@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the isolated PyPTO a2a3sim timewarp hook."""
+"""Install the isolated a2a3 timewarp hook."""
 
 from __future__ import annotations
 
@@ -41,26 +41,46 @@ def _load_plan() -> dict[str, Any]:
     plan = json.loads(Path(raw).read_text(encoding="utf-8"))
     if plan.get("schema_version") != 1:
         raise TimewarpHookError("timewarp plan must use schema_version 1")
-    if plan.get("execution_mode") != "timewarp" or plan.get("backend") != "a2a3sim":
-        raise TimewarpHookError("plan is not an a2a3sim timewarp plan")
+    if plan.get("execution_mode") != "timewarp" or plan.get("backend") != "a2a3":
+        raise TimewarpHookError("plan is not an a2a3 timewarp plan")
     if not plan.get("coverage", {}).get("runtime_stub_ready", False):
         raise TimewarpHookError("timewarp plan is not runtime-stub-ready")
     graph_models = plan.get("timewarp", {}).get("graph_models")
+    strategy = str(
+        plan.get("timewarp", {}).get(
+            "execution_strategy", "diagnostic_zero_duration_analytical_graph"
+        )
+    )
+    if strategy not in {
+        "native_control_flow_causal_kernel_delay",
+        "diagnostic_zero_duration_analytical_graph",
+    }:
+        raise TimewarpHookError(f"unsupported timewarp execution strategy: {strategy}")
+    if strategy == "native_control_flow_causal_kernel_delay":
+        if plan.get("timewarp", {}).get("native_wall_timing_used") is not False:
+            raise TimewarpHookError("causal timewarp must declare native_wall_timing_used=false")
+        if plan.get("timewarp", {}).get("step_models"):
+            raise TimewarpHookError("causal timewarp cannot contain scheduler-step timing models")
     if not isinstance(graph_models, list) or not graph_models:
         raise TimewarpHookError("timewarp plan has no graph models")
-    programs = set()
+    graph_keys = set()
     for model in graph_models:
         program = str(model.get("program", ""))
+        feature_key = json.dumps(model.get("features", {}), sort_keys=True, separators=(",", ":"))
+        graph_key = (program, feature_key)
         duration = model.get("duration_us")
         if (
             not program
-            or program in programs
+            or graph_key in graph_keys
             or not isinstance(duration, (int, float))
             or not math.isfinite(float(duration))
             or float(duration) < 0
         ):
             raise TimewarpHookError(f"invalid graph model: {model!r}")
-        programs.add(program)
+        slack = model.get("deadline_slack_us", 0.0)
+        if not isinstance(slack, (int, float)) or not math.isfinite(float(slack)) or float(slack) < 0:
+            raise TimewarpHookError(f"invalid graph deadline slack: {model!r}")
+        graph_keys.add(graph_key)
     return plan
 
 
@@ -86,15 +106,16 @@ static uint64_t load_u64(const unsigned char* p) {{ uint64_t v; std::memcpy(&v, 
 static uint32_t load_u32(const unsigned char* p) {{ uint32_t v; std::memcpy(&v, p, sizeof(v)); return v; }}
 {telemetry}
 
-extern "C" __attribute__((visibility("default"))) const char* simpler_cpu_sim_target() {{ return "a2a3sim"; }}
+extern "C" __attribute__((visibility("default"))) const char* simpler_cpu_sim_target() {{ return "a2a3"; }}
 extern "C" __attribute__((visibility("default"))) void kernel_entry(int64_t* args) {{
 {body}
 }}
 '''
 
 
-def _map_shared_environment() -> None:
+def _map_shared_environment(plan: dict[str, Any] | None = None) -> None:
     mappings = {
+        "PYPTO_TIMEWARP_PLAN": "PYPTO_SLEEP_PLAN",
         "PYPTO_TIMEWARP_MEMORY_PROFILE": "PYPTO_SLEEP_MEMORY_PROFILE",
         "PYPTO_TIMEWARP_MEMORY_ALLOW_NON_STRICT": "PYPTO_SLEEP_MEMORY_ALLOW_NON_STRICT",
         "PYPTO_TIMEWARP_TELEMETRY": "PYPTO_SLEEP_TELEMETRY",
@@ -109,37 +130,108 @@ def _map_shared_environment() -> None:
         else:
             os.environ.pop(target, None)
     os.environ["PYPTO_SLEEP_STRICT"] = os.environ.get("PYPTO_TIMEWARP_STRICT", "1")
+    strategy = str(
+        (plan or {}).get("timewarp", {}).get(
+            "execution_strategy", "diagnostic_zero_duration_analytical_graph"
+        )
+    )
+    os.environ["PYPTO_SLEEP_ZERO_DURATION"] = (
+        "0" if strategy == "native_control_flow_causal_kernel_delay" else "1"
+    )
     os.environ.pop("PYPTO_SLEEP_GRAPH_TIMING", None)
 
 
-def _install_serving_bridge(plan: dict[str, Any], timekeeper: ModuleType) -> None:
+def _select_graph_model(
+    program: str,
+    requested: dict[str, int] | None,
+    graph_models: list[dict[str, Any]],
+    sleep_hook: ModuleType,
+) -> dict[str, Any]:
+    candidates = [model for model in graph_models if str(model.get("program")) == program]
+    if not candidates:
+        raise TimewarpHookError(f"no timewarp graph model for {program}")
+    if len(candidates) == 1:
+        return candidates[0]
+    if requested is None:
+        raise TimewarpHookError(f"cannot derive graph features for {program}")
+    variants = [dict(model.get("features", {})) for model in candidates]
+    selected, reason = sleep_hook._dispatch_variant_features(variants, requested)
+    if selected is None:
+        raise TimewarpHookError(
+            f"no bounded timewarp graph variant for {program}: "
+            f"reason={reason}, requested={requested}, variants={variants}"
+        )
+    for model in candidates:
+        if dict(model.get("features", {})) == selected:
+            return model
+    raise TimewarpHookError(f"selected graph variant is unavailable for {program}")
+
+
+def _install_serving_bridge(
+    plan: dict[str, Any], timekeeper: ModuleType, sleep_hook: ModuleType
+) -> None:
+    common = ROOT / "pypto-common"
+    if str(common) not in sys.path:
+        sys.path.insert(0, str(common))
+    from model_adapter import load_bridge_module
+
+    graph_models = list(plan["timewarp"]["graph_models"])
+    strategy = str(plan["timewarp"]["execution_strategy"])
+    causal_kernel_delay = strategy == "native_control_flow_causal_kernel_delay"
+    if causal_kernel_delay:
+        # Causal mode already executes every modeled kernel delay inside the native
+        # control flow. A timekeeper step bridge would add non-model request latency.
+        return
+    client = timekeeper.TimewarpClient()
+
+    adapter = load_bridge_module()
+    if adapter is not None:
+        bridge = getattr(adapter, "install_timewarp", None)
+        if not callable(bridge):
+            raise TimewarpHookError("standalone model adapter has no install_timewarp bridge")
+
+        def report_graph(program: str, requested: dict[str, Any] | None) -> None:
+            if causal_kernel_delay:
+                return
+            model = _select_graph_model(program, requested, graph_models, sleep_hook)
+            duration_ns = round(float(model["duration_us"]) * 1000.0)
+            slack_ns = round(float(model.get("deadline_slack_us", 0.0)) * 1000.0)
+            client.graph(program, duration_ns, slack_ns)
+
+        bridge(
+            plan=plan,
+            timekeeper=timekeeper,
+            client=client,
+            sleep_hook=sleep_hook,
+            report_graph=report_graph,
+        )
+        return
+
     from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
     from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
     from pypto_serving.serving.server.ipc import decode_result
     from pypto_serving.serving.server.serving_worker import WorkerProcess
 
-    graph_durations_ns = {
-        str(model["program"]): round(float(model["duration_us"]) * 1000.0)
-        for model in plan["timewarp"]["graph_models"]
-    }
     client = timekeeper.TimewarpClient()
 
-    def report_graph(program: str) -> None:
-        try:
-            duration_ns = graph_durations_ns[program]
-        except KeyError as error:
-            raise TimewarpHookError(f"no timewarp graph model for {program}") from error
-        client.graph(program, duration_ns)
+    def report_graph(program: str, args: tuple[Any, ...], owner: Any) -> None:
+        if causal_kernel_delay:
+            return
+        requested = sleep_hook._dispatch_features(program, args, owner)
+        model = _select_graph_model(program, requested, graph_models, sleep_hook)
+        duration_ns = round(float(model["duration_us"]) * 1000.0)
+        deadline_slack_ns = round(float(model.get("deadline_slack_us", 0.0)) * 1000.0)
+        client.graph(program, duration_ns, deadline_slack_ns)
 
     original_run_l3 = L3DispatchMixin._run_l3
     original_submit_l3 = L3DispatchMixin._submit_l3
 
     def run_l3(self, callable_spec, *args, config=None):
-        report_graph(str(callable_spec.name))
+        report_graph(str(callable_spec.name), tuple(args), self)
         return original_run_l3(self, callable_spec, *args, config=config)
 
     def submit_l3(self, callable_spec, *args, config=None):
-        report_graph(str(callable_spec.name))
+        report_graph(str(callable_spec.name), tuple(args), self)
         return original_submit_l3(self, callable_spec, *args, config=config)
 
     L3DispatchMixin._run_l3 = run_l3
@@ -258,7 +350,7 @@ def install() -> None:
     plan = _load_plan()
     if not os.environ.get("PYPTO_TIMEWARP_SOCKET") or not os.environ.get("PYPTO_TIMEWARP_CLOCK"):
         raise TimewarpHookError("PYPTO_TIMEWARP_SOCKET and PYPTO_TIMEWARP_CLOCK are required")
-    _map_shared_environment()
+    _map_shared_environment(plan)
     sleep_hook = _load_module(SLEEP_HOOK, "pypto_timewarp_sleep_base")
     timekeeper = _load_module(TIMEKEEPER, "pypto_timewarp_clock")
     client = timekeeper.TimewarpClient()
@@ -278,10 +370,10 @@ def install() -> None:
         client.startup_duration(operation, round(remaining_us * 1000.0))
 
     sleep_hook._load_plan = load_timewarp_as_sleep_plan
-    sleep_hook._stub_source = lambda entry: _no_wait_stub_source(sleep_hook, entry)
-    sleep_hook._compensate_phase_duration = compensate_phase_duration
+    sleep_impl = sleep_hook._load_impl()
+    sleep_impl._compensate_memory_duration = compensate_phase_duration
     sleep_hook.install()
-    _install_serving_bridge(plan, timekeeper)
+    _install_serving_bridge(plan, timekeeper, sleep_hook)
     _INSTALLED = True
 
 

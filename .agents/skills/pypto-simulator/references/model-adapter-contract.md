@@ -1,103 +1,88 @@
-# 模型适配契约
+# 模型 Adapter 契约
 
-本文件定义新模型接入 `pypto-simulator` 时必须提供的边界。通用脚本不应加入模型名判断；模型
-差异应通过 profile 字段、adapter reference 和 manifest metadata 表达。
+通用脚本不添加模型名判断。模型差异通过独立 model skill、adapter module、profile metadata和manifest extension表达。
 
-## 适配层职责
+## 职责
 
-模型适配层可以提供：
+adapter必须提供：
 
-- serving command 和 request workload 构造；
-- tokenizer 或输入 token 精确构造；
-- program/phase/capture role 命名；
-- task 到 semantic tensor role 的映射；
-- weight、KV、window 和 runtime scratch 的 exact allocation 分类；
-- producer control output 的 ABI 描述；
-- feature extractor，例如 active batch、active tokens、KV length、dtype、world size；
-- 多 program 或多生命周期之间的 feature selection policy。
+- serving command、request/tokenizer和metric bridge；
+- checkpoint/runtime/toolchain identity；
+- program/phase/capture role/lifecycle枚举；
+- scheduler/runtime args到标准 feature映射；
+- task/kernel到 semantic tensor role；
+- exact memory allocation/materialization分类；
+- control-output ABI和timing-only provider；
+- topology placement、collective data/control分类；
+- shared runner或standalone compile/dispatch/step/output hooks；
+- 模型 profile matrix和traffic case生成规则。
 
-适配层不应改变：
+adapter不得改变 task interception boundary、scalar latency identity、schema、strict coverage、holdout隔离、sleep/timewarp语义或 5% acceptance门禁。
 
-- task-level interception boundary；
-- profile/model/plan schema；
-- strict coverage 和 extrapolation policy；
-- sleep、timewarp、device-delay 的 launcher 隔离；
-- native-A/B bracket 和 5% acceptance 规则。
+## 加载
 
-新模型的 serving runner 不应被通用 hook 直接 import。设置：
+shared runner可通过：
 
 ```bash
-export PYPTO_MODEL_RUNNER_MODULE=pypto_serving.model.<family>.npu_runner
-export PYPTO_MODEL_RUNNER_CLASS=<RunnerClass>
+export PYPTO_MODEL_RUNNER_MODULE=package.model.runner
+export PYPTO_MODEL_RUNNER_CLASS=RunnerClass
 ```
 
-Qwen 仍有兼容默认；其他模型缺少这两个变量时 fail closed。
+standalone stack通过：
 
-## 最小 metadata
+```bash
+export PYPTO_MODEL_ADAPTER_PATH=/absolute/path/to/adapter.py
+```
 
-每个模型至少需要定义：
+缺 adapter或hook时 fail closed。通用 hook不得 import具体 serving repository。
+
+## Metadata
 
 ```json
 {
   "model": {"family": "example", "model_id": "example-1"},
+  "runtime_identity": {},
   "programs": [
     {
       "name": "decode_program",
       "phase": "decode",
       "capture_roles": ["request_decode"],
-      "features": ["active_batch", "kv_length", "dtype"]
+      "control_features": ["active_batch", "kv_position", "dtype"]
     }
   ],
-  "tensor_roles": ["weight", "kv_cache", "control"],
+  "tensor_roles": ["weight", "kv_cache", "control", "window"],
   "control_outputs": [
-    {"name": "sampled_ids", "abi": "model-specific", "provider": "adapter"}
+    {"name": "token_record", "abi": "adapter-defined", "provider": "adapter"}
   ],
-  "memory": {
-    "weight_bytes": "exact runtime tensor sum",
-    "kv_bytes": "exact page_count * page_bytes"
-  }
+  "memory_domains": [],
+  "collectives": []
 }
 ```
 
-字段名可以由模型 reference 细化，但不能用模型参数量、日志四舍五入值或尺寸阈值猜测 exact
-memory。allocation 分类必须由 one-shot token 或等价的精确调用身份完成；未知 allocation 默认
-真实执行或 fail closed，不能误分类成 weight/KV。
+exact memory不能由参数量、四舍五入日志或allocation size阈值猜测。unknown allocation保留真实执行或拒绝。
+
+## Topology
+
+`TP/DP/EP world size > 1` 时，每个 program声明 placement、expected ranks、sharded/replicated tensor、collective和output owner。placement可为 `all_ranks`、`rank_subset`、`leader_only`，但必须来自真实 host orchestration和tensor placement；process/device数量本身不是 topology evidence。
+
+leader-only只适用于设计上的 owner program，不能掩盖缺失的 model parallel dispatch。跨节点还需声明node/rank mapping、transport和collective message shapes。
+
+## Feature 与性能分离
+
+control feature可包含 program、phase、batch、Q/P、KV page、routing和rank placement，用于选择 control family。performance lookup只能使用 `(kernel_name, ordered_input_shapes)`。rank-specific control output允许，rank-specific scalar duration禁止。
+
+## Collective
+
+adapter将 callable分类为 modeled data work、preserved control primitive或 opaque。opaque collective strict fail closed；不得把其整体 wall time作为 scalar kernel duration。
+
+## MoE
+
+MoE adapter额外提供 router ABI、top-k、expert placement、per-expert token shape、capacity/drop/padding、dispatch/combine all-to-all、shared/local/remote expert和skew workload generator。routing decision只驱动控制分派；只有产生的 ordered input shapes影响 duration lookup。
 
 ## Workload 矩阵
 
-适配层应声明实际覆盖的 workload axes，而不是只给一个端到端样本。至少区分：
+matrix必须覆盖 prompt/output、batch/concurrency、KV/page、prefill/decode/mixed、dtype、topology/collective和条件生命周期。baseline kernel-shape cell至少三个独立 workload；train/holdout/traffic在采集前隔离。
 
-- prompt/input token 数；
-- output token 数；
-- active batch/concurrency；
-- KV length 或 page count；
-- prefill、decode、sampling 和初始化生命周期；
-- dtype、resource shape、block count；
-- world size、rank 和通信模式。
+## 文件边界
 
-每个需要作为模型 baseline 的 feature point 至少使用三个独立 native workload。同一 dispatch 内的
-重复 task 只增加 raw observation，不增加 workload confidence。
-
-## Control output
-
-模拟器只保证控制流可继续，不保证模型数值正确。适配层必须明确：
-
-- producer task；
-- output tensor descriptor；
-- 有效字段和 padding；
-- simulator provider 写入方式；
-- terminal/非 terminal output 语义。
-
-不明确的 control output 必须阻止 `runtime_stub_ready=true`。
-
-## 推荐文件布局
-
-```text
-references/
-|-- <model>-adapter.md              模型特有 ABI、feature、memory、命令
-|-- <model>-validation.md           模型特有 bracket 和证据
-examples/
-`-- <model>-*.json                  contract fixture，不是硬件测量
-```
-
-模型 reference 可以引用通用的 `manifest-contract.md` 和四个子 skill，但不应复制通用流程全文。
+每个模型使用独立 skill：`SKILL.md`、`adapter.py`、`references/adapter.md`和必要 scripts。只保留实现路径、ABI和矩阵规则；采集结果、误差、accepted cell、artifact路径和设备状态存放在 repository 外。

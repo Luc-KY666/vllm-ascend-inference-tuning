@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "seed": 20261127,
+  "warmup_rounds": 1,
+  "measure_rounds": 3,
+  "cases": [
+    {
+      "id": "mixed-length-wave-exit-churn",
+      "requests": 16,
+      "concurrency": 16,
+      "request_shapes": [
+        {"input_tokens": 8, "output_tokens": 2, "repeat": 2},
+        {"input_tokens": 8, "output_tokens": 16, "repeat": 2},
+        {"input_tokens": 16, "output_tokens": 4, "repeat": 2},
+        {"input_tokens": 16, "output_tokens": 12, "repeat": 2},
+        {"input_tokens": 32, "output_tokens": 3, "repeat": 2},
+        {"input_tokens": 32, "output_tokens": 8, "repeat": 2},
+        {"input_tokens": 64, "output_tokens": 5, "repeat": 2},
+        {"input_tokens": 128, "output_tokens": 10, "repeat": 2}
+      ],
+      "arrival": {"mode": "wave"}
+    },
+    {
+      "id": "staggered-trace-dynamic-tail",
+      "requests": 24,
+      "concurrency": 16,
+      "request_shapes": [
+        {"input_tokens": 8, "output_tokens": 2, "repeat": 4},
+        {"input_tokens": 24, "output_tokens": 6, "repeat": 4},
+        {"input_tokens": 48, "output_tokens": 12, "repeat": 4},
+        {"input_tokens": 96, "output_tokens": 4, "repeat": 4},
+        {"input_tokens": 128, "output_tokens": 16, "repeat": 4},
+        {"input_tokens": 192, "output_tokens": 8, "repeat": 4}
+      ],
+      "arrival": {
+        "mode": "trace",
+        "offsets_ms": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 7, 9, 12, 15, 20, 30]
+      }
+    },
+    {
+      "id": "poisson-mixed-continuous-batching",
+      "requests": 32,
+      "concurrency": 16,
+      "request_shapes": [
+        {"input_tokens": 8, "output_tokens": 3, "repeat": 4},
+        {"input_tokens": 32, "output_tokens": 7, "repeat": 4},
+        {"input_tokens": 64, "output_tokens": 15, "repeat": 4},
+        {"input_tokens": 128, "output_tokens": 5, "repeat": 4},
+        {"input_tokens": 16, "output_tokens": 11, "repeat": 4},
+        {"input_tokens": 48, "output_tokens": 4, "repeat": 4},
+        {"input_tokens": 96, "output_tokens": 9, "repeat": 4},
+        {"input_tokens": 192, "output_tokens": 6, "repeat": 4}
+      ],
+      "arrival": {"mode": "poisson", "qps": 24}
+    }
+  ]
+}

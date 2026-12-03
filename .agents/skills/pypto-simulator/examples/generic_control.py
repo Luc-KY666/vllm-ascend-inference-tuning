@@ -1,14 +1,14 @@
-"""Qwen control-output helpers for timing-only simulation."""
+"""Model-neutral padded control-output fixture for contract tests."""
 
 from __future__ import annotations
 
 
-def materialize_sampled_ids(
+def materialize_token_ids(
     batch_size: int,
     width: int = 8,
     token_id: int = 1,
 ) -> list[list[int]]:
-    """Return padded sampled-ID rows with only column zero populated."""
+    """Return padded token-ID rows with only column zero populated."""
     if batch_size < 0:
         raise ValueError("batch_size must be non-negative")
     if width < 1:

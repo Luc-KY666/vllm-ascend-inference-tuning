@@ -3,8 +3,8 @@
     "note": "Contract fixture only; durations are not hardware measurements"
   },
   "model": {
-    "family": "qwen",
-    "model_id": "qwen3-14b"
+    "family": "example_decoder",
+    "model_id": "example-decoder"
   },
   "source": {
     "kind": "fixture",
@@ -25,14 +25,14 @@
         "kernel_batch": 1
       },
       "kernel_ids": [-1, 0, -1],
-      "kernel_names": ["token_embed"],
+      "kernel_names": ["rms_norm"],
       "program": "decode_fwd",
       "kind": "compute",
       "outputs": [],
       "phase": "decode",
       "resource_shape": "AIV",
       "task_id": "t0",
-      "task_name": "token_embed",
+      "task_name": "rms_norm",
       "tensor_roles": ["control", "weight"]
     },
     {
@@ -52,7 +52,7 @@
         "kv_length": 512
       },
       "kernel_ids": [1, 2, 3],
-      "kernel_names": ["decode_attention_aic", "decode_attention_aiv"],
+      "kernel_names": ["paged_attention_aic", "paged_attention_aiv"],
       "program": "decode_fwd",
       "kind": "compute",
       "outputs": [],

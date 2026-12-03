@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "seed": 20261126,
+  "warmup_rounds": 1,
+  "measure_rounds": 3,
+  "cases": [
+    {
+      "id": "random-uniform-fixed-qps",
+      "requests": 64,
+      "concurrency": 16,
+      "input_tokens": {
+        "distribution": "uniform",
+        "min": 32,
+        "max": 256
+      },
+      "output_tokens": {
+        "distribution": "uniform",
+        "min": 8,
+        "max": 64
+      },
+      "arrival": {
+        "mode": "fixed_qps",
+        "qps": 20
+      }
+    },
+    {
+      "id": "random-uniform-burst",
+      "requests": 64,
+      "concurrency": 16,
+      "input_tokens": {
+        "distribution": "uniform",
+        "min": 128,
+        "max": 384
+      },
+      "output_tokens": {
+        "distribution": "uniform",
+        "min": 16,
+        "max": 128
+      },
+      "arrival": {
+        "mode": "burst",
+        "burst_size": 16,
+        "interval_ms": 250
+      }
+    }
+  ]
+}

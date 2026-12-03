@@ -14,11 +14,20 @@ from typing import Any
 COMMON = Path(__file__).resolve().parents[2] / "pypto-common"
 sys.path.insert(0, str(COMMON))
 
-from pypto_contract import ContractError, normalize_profile_manifest, write_json
+from model_adapter import load_bridge_module
+from pypto_contract import (
+    ContractError,
+    kernel_shape_key,
+    kernel_shape_signature,
+    normalize_profile_manifest,
+    write_json,
+)
 
 SLOTS = ("AIC", "AIV0", "AIV1")
 COMM_RE = re.compile(
-    r"(?:allreduce|allgather|reduce_scatter|alltoall|send|recv|window|hccs|comm)",
+    r"(?:allreduce|allgather|reduce_scatter|alltoall|send|recv|window|hccs|comm|"
+    r"tp_(?:reuse|publish|ready|wait|reduce|release|clear_credits)|"
+    r"remote_(?:load|store)|notify|(?:^|_)wait(?:$|_))",
     re.IGNORECASE,
 )
 SAMPLE_RE = re.compile(r"(?:greedy|sample)", re.IGNORECASE)
@@ -35,8 +44,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--phase", required=True)
     parser.add_argument("--program")
     parser.add_argument("--workload-id", help="stable identity for one independent native capture")
-    parser.add_argument("--features-json", default="{}", help="JSON object or path to one")
+    parser.add_argument("--features-json", default="{}", help="exact runtime feature object or path")
+    parser.add_argument(
+        "--latency-features-json",
+        help=(
+            "adapter-validated latency-coordinate projection object or path; "
+            "the exact runtime features remain bound in source evidence"
+        ),
+    )
+    parser.add_argument(
+        "--control-evidence-json",
+        help="adapter-owned request-level control evidence object or path",
+    )
     parser.add_argument("--require-level4", action="store_true")
+    parser.add_argument(
+        "--separate-kernel-profile",
+        action="store_true",
+        help=(
+            "write task/DAG metadata without duration samples; all performance "
+            "evidence remains exclusively in kernel_profile.json"
+        ),
+    )
     parser.add_argument("--output", type=Path, required=True)
     return parser.parse_args()
 
@@ -50,12 +78,24 @@ def _one(path: Path, pattern: str, explicit: Path | None) -> Path:
     return matches[0].resolve()
 
 
-def _features(raw: str) -> dict[str, Any]:
-    candidate = Path(raw)
-    text = candidate.read_text(encoding="utf-8") if candidate.is_file() else raw
+def _json_object(raw: str, option: str) -> dict[str, Any]:
+    stripped = raw.lstrip()
+    if stripped.startswith("{"):
+        text = raw
+    else:
+        candidate = Path(raw)
+        text = candidate.read_text(encoding="utf-8") if candidate.is_file() else raw
     value = json.loads(text)
     if not isinstance(value, dict):
-        raise ContractError("--features-json must decode to an object")
+        raise ContractError(f"{option} must decode to an object")
+    return value
+
+
+def _features(raw: str) -> dict[str, Any]:
+    value = _json_object(raw, "--features-json")
+    nested = value.get("features")
+    if isinstance(nested, dict) and value.get("dispatch_ordinal") is not None:
+        return nested
     return value
 
 
@@ -114,6 +154,25 @@ def _workload_identity(capture_dir: Path, explicit: str | None) -> tuple[str, di
     return workload_id, {"workload_id_source": str(timing_path.resolve()), **identity}
 
 
+def _capture_rank(capture_dir: Path) -> int | None:
+    observed: set[int] = set()
+    for identity_name in ("dispatch_identity.timing.json", "dispatch_identity.json"):
+        identity_path = capture_dir / identity_name
+        if not identity_path.is_file():
+            continue
+        identity = json.loads(identity_path.read_text(encoding="utf-8"))
+        if identity.get("chip_rank") is not None:
+            observed.add(int(identity["chip_rank"]))
+    for parent in (capture_dir, *capture_dir.parents):
+        match = re.fullmatch(r"rank([0-9]+)", parent.name)
+        if match is not None:
+            observed.add(int(match.group(1)))
+            break
+    if len(observed) > 1:
+        raise ContractError(f"capture rank identity mismatch: {sorted(observed)}")
+    return next(iter(observed)) if observed else None
+
+
 def _task_id(value: Any) -> int:
     try:
         return int(value)
@@ -160,7 +219,30 @@ def _slot(row: dict[str, Any], active: list[str], physical_slots: dict[int, str]
     )
 
 
-def _control_outputs(task: dict[str, Any], task_name: str) -> list[dict[str, Any]]:
+def _collection_environment(capture_dir: Path) -> dict[str, Any] | None:
+    for parent in (capture_dir, *capture_dir.parents):
+        path = parent / "collection_run.json"
+        if not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        environment = record.get("npu_environment")
+        if isinstance(environment, dict):
+            return environment
+        return None
+    return None
+def _control_outputs(
+    task: dict[str, Any], task_name: str, adapter: Any | None = None
+) -> list[dict[str, Any]]:
+    if adapter is not None:
+        detector = getattr(adapter, "profile_control_outputs", None)
+        if callable(detector):
+            outputs = detector(task, task_name)
+            if not isinstance(outputs, list) or any(not isinstance(item, dict) for item in outputs):
+                raise ContractError("model adapter profile_control_outputs must return a list of objects")
+            return outputs
     if not SAMPLE_RE.search(task_name):
         return []
     outputs = []
@@ -198,9 +280,29 @@ def main() -> int:
         if args.require_level4 and level != 4:
             raise ContractError(f"level-4 capture required, got level {level}")
         names = _name_map(name_path)
-        features = _features(args.features_json)
+        adapter = load_bridge_module()
+        exact_features = _features(args.features_json)
+        features = exact_features
+        if args.latency_features_json is not None:
+            if adapter is None:
+                raise ContractError("--latency-features-json requires a model adapter")
+            validate_projection = getattr(
+                adapter, "validate_latency_feature_projection", None
+            )
+            if not callable(validate_projection):
+                raise ContractError(
+                    "model adapter has no validate_latency_feature_projection extension"
+                )
+            features = _features(args.latency_features_json)
+            projection_error = validate_projection(exact_features, features)
+            if projection_error is not None:
+                raise ContractError(
+                    f"invalid latency feature projection: {projection_error}"
+                )
         program = _program_name(capture_dir, args.program)
         workload_id, workload_identity = _workload_identity(capture_dir, args.workload_id)
+        chip_rank = _capture_rank(capture_dir)
+        environment = _collection_environment(capture_dir)
         physical_slots = _physical_slot_map(swimlane_path, decoded)
 
         dep_tasks = deps.get("tasks")
@@ -228,12 +330,16 @@ def main() -> int:
             if len(kernel_ids) != 3:
                 raise ContractError(f"task {task_id} has invalid kernel_ids")
             active = [slot for slot, func_id in zip(SLOTS, kernel_ids) if func_id >= 0]
-            kernel_names = [names.get(func_id, f"func_{func_id}") for func_id in kernel_ids if func_id >= 0]
+            kernel_names_by_subslot = {
+                slot: names.get(func_id, f"func_{func_id}")
+                for slot, func_id in zip(SLOTS, kernel_ids)
+                if func_id >= 0
+            }
+            kernel_names = list(kernel_names_by_subslot.values())
             task_name = "+".join(kernel_names) if kernel_names else f"task_{task_id}"
             block_num = max(1, int(task.get("block_num", 1)))
             duration_samples: list[float] = []
             slot_samples: dict[str, list[float]] = defaultdict(list)
-            slot_block_samples: dict[str, list[list[float]]] = defaultdict(list)
             for epoch, rows in sorted(timed.get(task_id, {}).items()):
                 by_slot: dict[str, list[dict[str, Any]]] = defaultdict(list)
                 for row in rows:
@@ -250,19 +356,14 @@ def main() -> int:
                         incomplete_rows.append(f"{task_id}@{epoch}:{slot}:{len(values)}/{block_num}")
                         epoch_slot_values = {}
                         break
-                    # Keep the sorted physical-block distribution without claiming
-                    # an unavailable block_idx identity from the swimlane schema.
-                    sorted_values = sorted(values)
-                    slot_block_samples[slot].append(sorted_values)
-                    epoch_slot_values[slot] = sorted_values[-1]
+                    slot_samples[slot].extend(values)
+                    epoch_slot_values[slot] = max(values)
                 if not epoch_slot_values and active:
                     continue
-                for slot, value in epoch_slot_values.items():
-                    slot_samples[slot].append(value)
                 if epoch_slot_values:
                     duration_samples.append(max(epoch_slot_values.values()))
 
-            outputs = _control_outputs(task, task_name)
+            outputs = _control_outputs(task, task_name, adapter)
             roles = ["control"] if outputs else []
             if not active:
                 kind = "synchronization"
@@ -273,6 +374,7 @@ def main() -> int:
             normalized_tasks.append(
                 {
                     "task_id": str(task_id),
+                    "latency_site_id": str(task_id),
                     "task_name": task_name,
                     "program": program,
                     "phase": args.phase,
@@ -282,14 +384,16 @@ def main() -> int:
                     "active_subslots": active,
                     "kernel_ids": kernel_ids,
                     "kernel_names": kernel_names,
+                    "kernel_names_by_subslot": kernel_names_by_subslot,
                     "dependencies": [str(value) for value in sorted(dependencies.get(task_id, set()))],
                     "tensor_roles": roles,
                     "features": features,
                     "duration_samples_us": duration_samples,
                     "subslot_duration_samples_us": dict(slot_samples),
-                    "subslot_block_duration_samples_us": dict(slot_block_samples),
                     "outputs": outputs,
                     "metadata": {
+                        "latency_site_id": str(task_id),
+                        **({"chip_rank": chip_rank} if chip_rank is not None else {}),
                         "scope": task.get("scope"),
                         "args": task.get("args", []),
                         "external_dependencies": [
@@ -298,6 +402,19 @@ def main() -> int:
                     },
                 }
             )
+
+        if args.control_evidence_json is not None:
+            if adapter is None:
+                raise ContractError("--control-evidence-json requires a model adapter")
+            apply_evidence = getattr(adapter, "apply_profile_control_evidence", None)
+            if not callable(apply_evidence):
+                raise ContractError(
+                    "model adapter has no apply_profile_control_evidence extension"
+                )
+            evidence = _json_object(
+                args.control_evidence_json, "--control-evidence-json"
+            )
+            apply_evidence(normalized_tasks, evidence)
 
         raw_manifest = {
             "model": {"family": args.model_family, "model_id": args.model_id},
@@ -311,10 +428,22 @@ def main() -> int:
                 "chip_swimlane_level": level,
                 "workload_id": workload_id,
                 "workload_identity": workload_identity,
+                "exact_runtime_features": exact_features,
+                "latency_features_projected": args.latency_features_json is not None,
+                **({"chip_rank": chip_rank} if chip_rank is not None else {}),
+                **(
+                    {"control_evidence": evidence}
+                    if args.control_evidence_json is not None
+                    else {}
+                ),
+                **({"environment": environment} if environment is not None else {}),
             },
             "metadata": {
                 "runtime": decoded.get("runtime"),
                 "program": program,
+                "exact_runtime_features": exact_features,
+                "latency_features": features,
+                **({"chip_rank": chip_rank} if chip_rank is not None else {}),
                 "incomplete_physical_rows": incomplete_rows,
                 "external_predecessor_task_ids": [
                     str(value)
@@ -326,22 +455,94 @@ def main() -> int:
             "tasks": normalized_tasks,
         }
         manifest = normalize_profile_manifest(raw_manifest)
+        kernel_groups: dict[str, dict[str, Any]] = {}
+        for task in manifest["tasks"]:
+            for slot, func_id in zip(SLOTS, task["kernel_ids"]):
+                if int(func_id) < 0:
+                    continue
+                kernel_name = task.get("kernel_names_by_subslot", {}).get(slot)
+                if not kernel_name:
+                    raise ContractError(
+                        f"task {task['task_id']} has no kernel name for active slot {slot}"
+                    )
+                key = kernel_shape_key(kernel_name, task)
+                signature = kernel_shape_signature(kernel_name, task)
+                group = kernel_groups.setdefault(
+                    key,
+                    {
+                        "kernel_shape_key": key,
+                        "signature": signature,
+                        "duration_samples_us": [],
+                        "observed_func_ids": set(),
+                        "observed_subslots": set(),
+                        "observed_block_nums": set(),
+                        "invocation_count": 0,
+                        "example_task_ids": [],
+                    },
+                )
+                if group["signature"] != signature:
+                    raise ContractError(f"kernel shape key collision for {key}")
+                group["duration_samples_us"].extend(
+                    float(value)
+                    for value in task.get("subslot_duration_samples_us", {}).get(slot, [])
+                )
+                group["observed_func_ids"].add(int(func_id))
+                group["observed_subslots"].add(slot)
+                group["observed_block_nums"].add(int(task["block_num"]))
+                group["invocation_count"] += 1
+                if len(group["example_task_ids"]) < 8:
+                    group["example_task_ids"].append(str(task["task_id"]))
+        kernel_samples = []
+        for key in sorted(kernel_groups):
+            group = kernel_groups[key]
+            kernel_samples.append(
+                {
+                    **{name: value for name, value in group.items() if not isinstance(value, set)},
+                    "observed_func_ids": sorted(group["observed_func_ids"]),
+                    "observed_subslots": sorted(group["observed_subslots"]),
+                    "observed_block_nums": sorted(group["observed_block_nums"]),
+                    "workload_id": manifest["source"]["workload_id"],
+                }
+            )
+        kernel_manifest = {
+            "schema_version": 1,
+            "kind": "pypto_kernel_profile",
+            "performance_contract": "duration_by_kernel_name_and_ordered_input_shapes",
+            "source": manifest["source"],
+            "kernel_samples": kernel_samples,
+        }
+        if args.separate_kernel_profile:
+            manifest["metadata"]["control_flow_only"] = True
+            manifest["metadata"]["performance_profile"] = "kernel_profile.json"
+            for task in manifest["tasks"]:
+                task["duration_samples_us"] = []
+                task["subslot_duration_samples_us"] = {}
     except (OSError, ValueError, ImportError, ContractError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
     measured = sum(bool(task["duration_samples_us"]) for task in manifest["tasks"])
+    measured_kernels = sum(bool(item["duration_samples_us"]) for item in kernel_samples)
     coverage = {
         "schema_version": 1,
         "task_count": len(manifest["tasks"]),
         "measured_task_count": measured,
         "unmeasured_task_count": len(manifest["tasks"]) - measured,
+        "kernel_shape_count": len(kernel_samples),
+        "measured_kernel_shape_count": measured_kernels,
+        "unmeasured_kernel_shape_count": len(kernel_samples) - measured_kernels,
         "incomplete_physical_rows": incomplete_rows,
-        "complete": not incomplete_rows and measured > 0,
+        "complete": (
+            not incomplete_rows
+            and measured_kernels > 0
+            and (args.separate_kernel_profile or measured > 0)
+        ),
+        "control_flow_only": args.separate_kernel_profile,
         "npu_accessed": False,
         "source_npu_measured": True,
     }
     write_json(args.output / "profile_manifest.json", manifest)
+    write_json(args.output / "kernel_profile.json", kernel_manifest)
     write_json(args.output / "coverage.json", coverage)
     print(args.output / "profile_manifest.json")
     return 0

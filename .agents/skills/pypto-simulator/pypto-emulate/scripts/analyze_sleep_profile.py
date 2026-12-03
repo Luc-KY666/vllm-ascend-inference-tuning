@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare native-delay block targets with level-4 observed durations."""
+"""Compare sleep block targets with level-4 observed durations."""
 
 from __future__ import annotations
 

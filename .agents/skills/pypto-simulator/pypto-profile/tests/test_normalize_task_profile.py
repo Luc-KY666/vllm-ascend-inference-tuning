@@ -14,7 +14,7 @@ sys.path.insert(0, str(COMMON))
 from pypto_contract import should_intercept
 
 SCRIPT = ROOT / "pypto-profile" / "scripts" / "normalize_task_profile.py"
-EXAMPLE = ROOT / "examples" / "qwen-decode-task-profile.json"
+EXAMPLE = ROOT / "examples" / "generic-decode-task-profile.json"
 
 
 class NormalizeTaskProfileTests(unittest.TestCase):
@@ -32,7 +32,7 @@ class NormalizeTaskProfileTests(unittest.TestCase):
         )
         self.assertFalse(should_intercept({"kind": "synchronization"}))
 
-    def test_normalizes_qwen_fixture_without_npu(self) -> None:
+    def test_normalizes_generic_fixture_without_npu(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "profile"
             subprocess.run(
@@ -51,7 +51,7 @@ class NormalizeTaskProfileTests(unittest.TestCase):
             manifest = json.loads((output / "profile_manifest.json").read_text())
             coverage = json.loads((output / "coverage.json").read_text())
 
-        self.assertEqual(manifest["model"]["family"], "qwen")
+        self.assertEqual(manifest["model"]["family"], "example_decoder")
         self.assertEqual(coverage["task_count"], 4)
         self.assertEqual(coverage["measured_task_count"], 3)
         self.assertEqual(coverage["intercepted_task_count"], 3)
@@ -59,7 +59,7 @@ class NormalizeTaskProfileTests(unittest.TestCase):
 
     def test_rejects_unknown_dependency(self) -> None:
         raw = {
-            "model": {"family": "qwen", "model_id": "test"},
+            "model": {"family": "example_decoder", "model_id": "test"},
             "tasks": [
                 {
                     "task_id": "t0",

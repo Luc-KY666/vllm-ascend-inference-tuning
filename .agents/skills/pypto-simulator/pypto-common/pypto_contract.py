@@ -137,41 +137,6 @@ def normalize_task(task: dict[str, Any], index: int) -> dict[str, Any]:
             values, f"subslot_duration_samples_us.{slot}"
         )
 
-    raw_block_samples = task.get("subslot_block_duration_samples_us", {})
-    if not isinstance(raw_block_samples, dict):
-        raise ContractError(
-            f"tasks[{index}].subslot_block_duration_samples_us must be an object"
-        )
-    block_samples = {}
-    for raw_slot, epochs in raw_block_samples.items():
-        slot = str(raw_slot).upper()
-        if slot not in active_subslots:
-            raise ContractError(
-                f"tasks[{index}] has block samples for inactive subslot {slot!r}"
-            )
-        if not isinstance(epochs, list):
-            raise ContractError(
-                f"subslot_block_duration_samples_us.{slot} must be a list"
-            )
-        normalized_epochs = []
-        for epoch_index, values in enumerate(epochs):
-            normalized = _duration_values(
-                values,
-                f"subslot_block_duration_samples_us.{slot}[{epoch_index}]",
-            )
-            if len(normalized) != block_num:
-                raise ContractError(
-                    f"subslot_block_duration_samples_us.{slot}[{epoch_index}] "
-                    f"has {len(normalized)} blocks, expected {block_num}"
-                )
-            if normalized != sorted(normalized):
-                raise ContractError(
-                    f"subslot_block_duration_samples_us.{slot}[{epoch_index}] "
-                    "must be sorted"
-                )
-            normalized_epochs.append(normalized)
-        block_samples[slot] = normalized_epochs
-
     dependencies = _string_list(task.get("dependencies", []), "dependencies")
     tensor_roles = [
         role.lower()
@@ -180,6 +145,17 @@ def normalize_task(task: dict[str, Any], index: int) -> dict[str, Any]:
     kernel_names = _string_list(task.get("kernel_names", []), "kernel_names")
     kernel_ids = _kernel_ids(task.get("kernel_ids"), f"tasks[{index}].kernel_ids")
     expected_slots = [slot for slot, value in zip(("AIC", "AIV0", "AIV1"), kernel_ids) if value >= 0]
+    raw_names_by_subslot = task.get("kernel_names_by_subslot", {})
+    if not isinstance(raw_names_by_subslot, dict):
+        raise ContractError(f"tasks[{index}].kernel_names_by_subslot must be an object")
+    kernel_names_by_subslot = {
+        str(slot).upper(): str(name)
+        for slot, name in raw_names_by_subslot.items()
+    }
+    if kernel_names_by_subslot and set(kernel_names_by_subslot) != set(expected_slots):
+        raise ContractError(
+            f"tasks[{index}].kernel_names_by_subslot does not match active kernel slots"
+        )
     if expected_slots and sorted(expected_slots) != active_subslots:
         raise ContractError(
             f"tasks[{index}].kernel_ids active slots {sorted(expected_slots)} "
@@ -209,11 +185,11 @@ def normalize_task(task: dict[str, Any], index: int) -> dict[str, Any]:
         "dependencies": dependencies,
         "tensor_roles": sorted(set(tensor_roles)),
         "kernel_names": sorted(set(kernel_names)),
+        "kernel_names_by_subslot": dict(sorted(kernel_names_by_subslot.items())),
         "kernel_ids": kernel_ids,
         "features": features,
         "duration_samples_us": _duration_samples(task),
         "subslot_duration_samples_us": dict(sorted(subslot_samples.items())),
-        "subslot_block_duration_samples_us": dict(sorted(block_samples.items())),
         "outputs": outputs,
         "metadata": metadata,
     }
@@ -276,21 +252,88 @@ def should_intercept(task: dict[str, Any]) -> bool:
     )
 
 
-def latency_group_signature(task: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
-    """Stable identity shared by all measured feature points for one task site."""
+def ordered_input_shapes(task: dict[str, Any]) -> list[list[int]]:
+    """Canonical input tensor shapes ordered by callable argument index."""
+    raw_args = task.get("metadata", {}).get("args", [])
+    if not isinstance(raw_args, list):
+        raise ContractError("task metadata.args must be a list")
+    ordered: list[tuple[int, list[int]]] = []
+    for index, raw in enumerate(raw_args):
+        if not isinstance(raw, dict):
+            raise ContractError(f"task metadata.args[{index}] must be an object")
+        argument_type = str(raw.get("type", "")).upper()
+        if argument_type not in {"INPUT", "INOUT"}:
+            continue
+        try:
+            arg_index = int(raw.get("idx", index))
+            shape = [int(value) for value in raw.get("shape", [])]
+        except (TypeError, ValueError) as error:
+            raise ContractError(
+                f"task metadata.args[{index}] has invalid index or shape"
+            ) from error
+        ordered.append((arg_index, shape))
+    return [shape for _, shape in sorted(ordered)]
+
+
+def kernel_shape_signature(kernel_name: str, task: dict[str, Any]) -> dict[str, Any]:
+    name = str(kernel_name).strip()
+    if not name:
+        raise ContractError("kernel name is required")
     return {
+        "kernel_name": name,
+        "ordered_input_shapes": ordered_input_shapes(task),
+    }
+
+
+def kernel_shape_key(kernel_name: str, task: dict[str, Any]) -> str:
+    payload = canonical_json(kernel_shape_signature(kernel_name, task)).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:24]
+
+
+def _latency_argument_signature(task: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return performance-relevant callable arguments without allocation identity."""
+    raw_args = task.get("metadata", {}).get("args", [])
+    if not isinstance(raw_args, list):
+        raise ContractError("task metadata.args must be a list")
+    signature = []
+    for index, raw in enumerate(raw_args):
+        if not isinstance(raw, dict):
+            raise ContractError(f"task metadata.args[{index}] must be an object")
+        try:
+            arg = {
+                "idx": int(raw.get("idx", index)),
+                "type": str(raw.get("type", "")),
+                "dtype": str(raw.get("dtype", "")),
+                "shape": [int(value) for value in raw.get("shape", [])],
+                "strides": [int(value) for value in raw.get("strides", [])],
+                "start_offset": str(raw.get("start_offset", "0")),
+            }
+        except (TypeError, ValueError) as error:
+            raise ContractError(
+                f"task metadata.args[{index}] has invalid shape, stride, or index"
+            ) from error
+        signature.append(arg)
+    return sorted(signature, key=lambda arg: arg["idx"])
+
+
+def latency_group_signature(task: dict[str, Any], model: dict[str, Any]) -> dict[str, Any]:
+    """Deprecated task/feature diagnostic identity; never valid for strict plans."""
+    signature = {
         "model_family": str(model.get("family", "")).lower(),
         "model_id": str(model.get("model_id", "")),
         "program": task.get("program", "default"),
         "task_name": task.get("task_name", ""),
-        "phase": task.get("phase", "unknown"),
         "kind": task.get("kind", ""),
         "resource_shape": task.get("resource_shape", "NONE"),
         "block_num": int(task.get("block_num", 1)),
         "active_subslots": sorted(task.get("active_subslots", [])),
         "kernel_names": sorted(task.get("kernel_names", [])),
-        "kernel_ids": [int(value) for value in task.get("kernel_ids", [-1, -1, -1])],
+        "argument_signature": _latency_argument_signature(task),
     }
+    chip_rank = task.get("metadata", {}).get("chip_rank")
+    if chip_rank is not None:
+        signature["chip_rank"] = int(chip_rank)
+    return signature
 
 
 def latency_group_key(task: dict[str, Any], model: dict[str, Any]) -> str:

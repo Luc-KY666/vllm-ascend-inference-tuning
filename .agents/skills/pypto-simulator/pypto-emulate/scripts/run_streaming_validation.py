@@ -19,9 +19,9 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 WORKLOAD = HERE / "run_streaming_benchmark.py"
-SIMULATOR = HERE / "run_native_delay_simulator.py"
+SIMULATOR = HERE / "run_sleep_simulator.py"
 METRICS = ("ttft_ms", "tpot_ms", "e2el_ms")
-STATS = ("mean", "p50", "p95")
+STATS = ("mean", "p50", "p95", "p99")
 
 
 def parse_args() -> argparse.Namespace:
@@ -30,6 +30,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--memory-profile", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument(
+        "--traffic-evidence",
+        type=Path,
+        required=True,
+        help="accepted exact workload/scheduler evidence for the benchmark manifest",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--poll-seconds", type=float, default=30.0)
@@ -41,11 +47,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ring-dep-pool", type=int, default=262144)
     parser.add_argument("--ring-task-window", type=int, default=262144)
     parser.add_argument("--ring-heap", type=int, default=1073741824)
+    parser.add_argument("--no-strict", action="store_true", help="diagnostic-only: allow a non-strict sleep plan")
     parser.add_argument(
-        "--ptoas-root", type=Path, default=Path("/root/revati/.venvs/pypto-simulator")
+        "--python", type=Path,
+        default=Path("/data/disk1/liangkaiyi/pypto-serving/.venv-ci-7302/bin/python"),
     )
     parser.add_argument(
-        "--pypto-serving", type=Path, default=Path("/root/revati/pypto-serving")
+        "--pypto-lib", type=Path,
+        default=Path("/data/disk1/liangkaiyi/pypto-serving/.pypto-lib-ci"),
+    )
+    parser.add_argument(
+        "--pypto-cache-dir", type=Path,
+        default=Path("/data/disk1/liangkaiyi/pypto-serving/artifacts/pypto_cache_ci_7302"),
+    )
+    parser.add_argument(
+        "--ptoas-root", type=Path, default=Path("/data/disk1/liangkaiyi/pypto-serving/.venv")
+    )
+    parser.add_argument(
+        "--pypto-serving", type=Path, default=Path("/data/disk1/liangkaiyi/pypto-serving")
     )
     args = parser.parse_args()
     positive = (
@@ -111,12 +130,14 @@ def wait_for_device(device: int, poll_seconds: float, stability_seconds: float) 
 
 def serving_command(args: argparse.Namespace, output: Path) -> list[str]:
     return [
-        str(args.ptoas_root / "bin" / "python"),
+        str(args.python),
         str(WORKLOAD),
         "--manifest",
         str(args.manifest.resolve()),
         "--output",
         str(output),
+        "--traffic-evidence",
+        str(args.traffic_evidence.resolve()),
         "--",
         "--model",
         str(args.model.resolve()),
@@ -203,8 +224,47 @@ def metric_summary(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
             "mean": statistics.mean(values),
             "p50": percentile(values, 0.50),
             "p95": percentile(values, 0.95),
+            "p99": percentile(values, 0.99),
         }
     return summary
+
+
+def traffic_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    measured = [row for row in rows if row["phase"] == "measure"]
+    groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for row in measured:
+        groups.setdefault((str(row["case"]), int(row["round"])), []).append(row)
+    request_rates: list[float] = []
+    output_token_rates: list[float] = []
+    for key, group in groups.items():
+        completed = [float(row["request_completed_offset_ms"]) for row in group]
+        duration_s = max(completed) / 1000.0
+        if not math.isfinite(duration_s) or duration_s <= 0:
+            raise ValueError(f"traffic round {key} has invalid completion wall")
+        request_rates.append(len(group) / duration_s)
+        output_token_rates.append(
+            sum(int(row["output_tokens"]) for row in group) / duration_s
+        )
+
+    def stats(values: list[float]) -> dict[str, float]:
+        return {
+            "mean": statistics.mean(values),
+            "p50": percentile(values, 0.50),
+            "p95": percentile(values, 0.95),
+            "p99": percentile(values, 0.99),
+        }
+
+    queue_values = [
+        float(row["client_queue_ms"])
+        for row in measured
+        if row.get("client_queue_ms") is not None
+    ]
+    return {
+        "round_count": len(groups),
+        "client_queue_ms": stats(queue_values) if queue_values else None,
+        "requests_per_second": stats(request_rates),
+        "output_tokens_per_second": stats(output_token_rates),
+    }
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -213,6 +273,15 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "request_count": len(measured),
         "overall": metric_summary(measured),
+        "traffic": {
+            "overall": traffic_summary(measured),
+            "cases": {
+                case_id: traffic_summary(
+                    [row for row in measured if row["case"] == case_id]
+                )
+                for case_id in case_ids
+            },
+        },
         "cases": {
             case_id: metric_summary([row for row in measured if row["case"] == case_id])
             for case_id in case_ids
@@ -223,9 +292,14 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def compare_summaries(
     native_a: dict[str, Any], simulator: dict[str, Any], native_b: dict[str, Any]
 ) -> dict[str, Any]:
-    def compare_scope(a: dict[str, Any], sim: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    def compare_scope(
+        a: dict[str, Any],
+        sim: dict[str, Any],
+        b: dict[str, Any],
+        metrics: tuple[str, ...] = METRICS,
+    ) -> dict[str, Any]:
         result: dict[str, Any] = {}
-        for metric in METRICS:
+        for metric in metrics:
             result[metric] = {}
             for stat in STATS:
                 av = float(a[metric][stat])
@@ -242,7 +316,7 @@ def compare_summaries(
                 }
         return result
 
-    return {
+    result = {
         "overall": compare_scope(native_a["overall"], simulator["overall"], native_b["overall"]),
         "cases": {
             case_id: compare_scope(
@@ -253,6 +327,54 @@ def compare_summaries(
             for case_id in native_a["cases"]
         },
     }
+
+    def compare_traffic_scope(
+        a: dict[str, Any], sim: dict[str, Any], b: dict[str, Any]
+    ) -> dict[str, Any]:
+        compared: dict[str, Any] = {}
+        for metric in (
+            "client_queue_ms",
+            "requests_per_second",
+            "output_tokens_per_second",
+        ):
+            if a.get(metric) is None or sim.get(metric) is None or b.get(metric) is None:
+                compared[metric] = None
+                continue
+            values = compare_scope(
+                {metric: a[metric]},
+                {metric: sim[metric]},
+                {metric: b[metric]},
+                (metric,),
+            )[metric]
+            compared[metric] = {
+                stat: {
+                    "native_a": record["native_a_ms"],
+                    "simulator": record["simulator_ms"],
+                    "native_b": record["native_b_ms"],
+                    "native_midpoint": record["native_midpoint_ms"],
+                    "simulator_error_pct": record["simulator_error_pct"],
+                    "native_drift_pct": record["native_drift_pct"],
+                }
+                for stat, record in values.items()
+            }
+        return compared
+
+    result["traffic"] = {
+        "overall": compare_traffic_scope(
+            native_a["traffic"]["overall"],
+            simulator["traffic"]["overall"],
+            native_b["traffic"]["overall"],
+        ),
+        "cases": {
+            case_id: compare_traffic_scope(
+                native_a["traffic"]["cases"][case_id],
+                simulator["traffic"]["cases"][case_id],
+                native_b["traffic"]["cases"][case_id],
+            )
+            for case_id in native_a["cases"]
+        },
+    }
+    return result
 
 
 def all_within_threshold(comparison: dict[str, Any], threshold: float = 5.0) -> bool:
@@ -305,16 +427,17 @@ def run_case(
         child = serving_command(args, requests)
         if simulator:
             command = [
-                str(args.ptoas_root / "bin" / "python"),
+                str(args.python),
                 str(SIMULATOR),
                 "--plan",
                 str(args.plan.resolve()),
-                "--audit",
+                "--telemetry",
                 str(run_dir / "audit.jsonl"),
                 "--memory-profile",
                 str(args.memory_profile.resolve()),
                 "--memory-audit",
                 str(run_dir / "memory-audit.jsonl"),
+                *( ["--no-strict"] if args.no_strict else [] ),
                 "--",
                 *child,
             ]
@@ -356,11 +479,11 @@ def run_case(
 def main() -> int:
     args = parse_args()
     required = (args.model, args.plan, args.memory_profile, args.manifest)
-    ptoas_python = args.ptoas_root / "bin" / "python"
+    python = args.python
     if (
         not args.model.is_dir()
         or any(not path.is_file() for path in required[1:])
-        or not ptoas_python.is_file()
+        or not python.is_file()
     ):
         print(
             "error: model, plan, memory profile, manifest, or PTOAS Python is missing",
@@ -384,10 +507,15 @@ def main() -> int:
         "model": str(args.model.resolve()),
         "plan": str(args.plan.resolve()),
         "plan_sha256": hashlib.sha256(args.plan.read_bytes()).hexdigest(),
+        "no_strict": args.no_strict,
         "memory_profile": str(args.memory_profile.resolve()),
         "memory_profile_sha256": hashlib.sha256(args.memory_profile.read_bytes()).hexdigest(),
         "manifest": str(args.manifest.resolve()),
         "manifest_sha256": hashlib.sha256(args.manifest.read_bytes()).hexdigest(),
+        "python": str(args.python),
+        "pypto_lib": str(args.pypto_lib.resolve()),
+        "pypto_cache_dir": str(args.pypto_cache_dir.resolve()),
+        "ptoas_root": str(args.ptoas_root.resolve()),
         "device": args.device,
         "idle_stability_seconds": args.idle_stability_seconds,
         "max_model_len": args.max_model_len,
@@ -401,8 +529,9 @@ def main() -> int:
     env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
     env["PTOAS_ROOT"] = str(args.ptoas_root.resolve())
     env["PYPTO_CACHE"] = "1"
-    env.setdefault("PYPTO_CACHE_DIR", str((args.pypto_serving / "artifacts/pypto_cache").resolve()))
-    roots = [str(args.pypto_serving.resolve()), str((args.pypto_serving / "pypto-lib").resolve())]
+    env["PYPTO_CACHE_DIR"] = str(args.pypto_cache_dir.resolve())
+    env["PYPTO_LIB_ROOT"] = str(args.pypto_lib.resolve())
+    roots = [str(args.pypto_serving.resolve()), str(args.pypto_lib.resolve())]
     if env.get("PYTHONPATH"):
         roots.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(roots)

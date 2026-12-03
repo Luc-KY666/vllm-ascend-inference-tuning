@@ -4,11 +4,11 @@ import importlib.util
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "pypto-emulate" / "scripts" / "analyze_native_delay_profile.py"
+SCRIPT = ROOT / "pypto-emulate" / "scripts" / "analyze_sleep_profile.py"
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("native_delay_analysis", SCRIPT)
+    spec = importlib.util.spec_from_file_location("sleep_analysis", SCRIPT)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)

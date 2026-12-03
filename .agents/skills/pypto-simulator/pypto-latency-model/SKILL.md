@@ -1,79 +1,91 @@
 ---
 name: pypto-latency-model
-description: 从规范化 PyPTO profile 构建可审计的 task、subslot 和 physical-block 延迟模型。
+summary: 将独立 hardware observations 拟合为严格 scalar kernel-shape lookup，并用预先隔离的 holdout 验证 coverage、误差和稳定性。
 ---
 
-# PyPTO 延迟模型
+# PyPTO Latency Model
 
-本 skill 只负责把 `pypto-profile` 产出的 native evidence 转成 latency model。它不认识具体模型，
-也不负责启动 serving、替换 child 或执行 bracket。
+本 skill 实现主流程阶段 3。模型只预测 outlined child 内每个 logical kernel block 的 duration；不拟合 request、graph 或 scheduler wall time。
 
-## 输入与输出
+## Identity
 
-输入是一个或多个 `profile_manifest.json`。重复传入 `--manifest` 合并独立 capture：
+唯一 lookup key：
 
-```bash
-python .agents/skills/pypto-simulator/pypto-latency-model/scripts/fit_latency_models.py \
-  --manifest /tmp/capture-a/profile_manifest.json \
-  --manifest /tmp/capture-b/profile_manifest.json \
-  --manifest /tmp/capture-c/profile_manifest.json \
-  --min-samples 3 --min-workloads 3 \
-  --output /tmp/pypto-model
+```text
+(kernel_name, ordered_input_shapes) -> scalar duration distribution
 ```
 
-输出：
+`ordered_input_shapes` 仅包含按 argument index 排序的 INPUT/INOUT shape。以下字段不得进入 group、selection 或 prediction：output shape、block num/index、rank、caller、program、task/site、Q/P/B 和调用位置。
 
-- `model_manifest.json`：完整 group、signature、sample、range、confidence、provenance 和 block model；
-- `latency_lookup.json`：runtime 使用的紧凑 lookup 表。
+## Fit
 
-## Signature 与 confidence
+```bash
+python scripts/fit_kernel_latency_models.py \
+  --manifest train-kernel-profile.json \
+  --output /path/to/model \
+  --min-samples 3 --min-workloads 3
+```
 
-默认 latency signature 必须至少区分：
+流程：
 
-- model family/model id；
-- task name、phase、kind、resource shape；
-- block count、active subslot、kernel/callable name；
-- 所有有证据表明会改变延迟的动态 feature。
+1. schema 和单位校验；
+2. 排除 synchronization/control dynamic wait；
+3. 按 shape-only signature 分组；
+4. 按 workload_id 统计独立 workload；
+5. 保存 raw distribution、mean/median/rms/p90/p95/min/max；
+6. 依据最小 sample/workload 数标记 confidence；
+7. 写 coverage、provenance、environment identity 和 manifest digest。
 
-`sample_count` 表示 raw task observation，`workload_count` 表示独立 native capture。二者必须分开
-统计；同一 graph 的重复 layer/task 不能冒充独立 workload。
+exact kernel-name estimator override 允许：
 
-只有两个计数都达到命令阈值，point 才能成为 `baseline`；否则为 `low_confidence`。生产 strict
-model 默认只接受 exact point 或测量域内、categorical feature 完全一致的插值，禁止外推。
+```bash
+--kernel-duration-estimator KERNEL_NAME=p95
+```
 
-## Block 与 subslot
+override 只能 exact-name 匹配，并且必须在读取 holdout/E2E 之前由 train distribution 或 kernel 语义声明。最终 key不变。
 
-对 AIC/AIV/MIX task 保留：
+## Holdout
 
-- active subslot；
-- subslot completion duration；
-- `block_num`；
-- 每个 epoch 排序后的 physical-block duration distribution。
+train/cell-holdout/shape-holdout/structure-holdout/E2E 必须在 fit 前划分。执行：
 
-block rank 只表示排序后的 occupancy distribution，不恢复原始 physical block identity。vector 长度
-必须精确等于 `block_num`，不能补齐、截断、跨 block count 拼接或用另一个 workload 猜测。
+```bash
+python scripts/validate_kernel_profile_model.py \
+  --model /path/to/kernel_model_manifest.json \
+  --profile holdout-kernel-profile.json \
+  --output /path/to/model-validation.json
+```
 
-## 模型要求
+必须报告 per-cell absolute/signed error、duration-weighted absolute/signed error、critical-path error、coverage miss、按 kernel/phase/resource/collective 分类误差和 environment/thermal stability。完整判定见 `../references/latency-model-validation.md`。
 
-模型必须保留：
+## 插值
 
-- raw observation 和 source workload identity；
-- observed feature range；
-- per-group MAE/MAPE 和 critical-path-weighted error；
-- low-confidence、unsupported 和 extrapolation 状态；
-- compute、communication、memory、runtime-overhead 的独立边界。
+默认 exact-only。`--enable-collinear-shape-interpolation` 只声明以下受限能力：同一个 exact kernel name、相同 ordered-input shape schema、两个 measured anchor 之间，查询 shape 的所有变化维度必须共享同一个线性 fraction。resolver 只对 scalar duration 做线性组合，identity 仍是完整 `(kernel_name, ordered_input_shapes)`；不允许按 Q/P/B、rank、caller、program 或位置选模型。
 
-禁止按 ACLNN operation name 代替 outlined simpler task identity。一个 MIX/SPMD outlined task 即使
-内部包含多个 primitive operation，仍是一个 runtime scheduling node。
+```bash
+python scripts/fit_kernel_latency_models.py \
+  --manifest anchor-low.json \
+  --manifest anchor-high.json \
+  --output /path/to/model \
+  --min-samples 3 --min-workloads 3 \
+  --enable-collinear-shape-interpolation
+```
 
-## 新模型接入
+只有 profile matrix 在两端完整、独立 shape holdout 位于两端之间、且 holdout 证明误差门禁后，才能将该 bracket 用于 strict plan。多义 bracket、shape schema变化、非共线维度、缺失 estimator 和任何外推都 fail closed。holdout profile 不得加入 fit inputs。
 
-新模型的 feature extractor、program role、tensor role 和 control-output metadata 放入模型 reference，
-不要在 fitter 中增加 `if model == ...`。参见 `../references/model-adapter-contract.md` 和
-`../references/manifest-contract.md`。
+对于几十 k 长上下文，优先按 chunk/page/position 采 exact shape；插值只能减少中间 chunk shape 的 baseline 数，不能替代 chunk control、KV/page、memory 或 E2E evidence。
 
-## 前置条件
+## E2E 隔离
 
-- Python 3.10+；
-- 不需要 PyPTO、CANN 或 NPU；
-- fixture 只用于 schema 和 fitter contract 测试，不能作为硬件性能证据。
+native graph wall、step wall、TTFT、TPOT、E2EL、deadline 或 residual 只能作为验证证据，不能用于 estimator、scale、bias、补时或 timewarp duration。
+
+## 输出门禁
+
+`strict_ready=true` 至少要求：
+
+- 所有 admitted reachable data/compute kernel shape 有模型；
+- baseline workload count 达标；
+- 无 identity leak、signature conflict、control sample 或非法外推；
+- 独立 holdout 和 critical path 达到项目阈值；
+- model/env/profile digest 完整。
+
+fixture 只验证实现，不是性能证据。具体模型结果存放在 repository 外。

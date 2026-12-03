@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import atexit
 import ctypes
 import fcntl
 import hashlib
@@ -11,6 +10,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -27,6 +27,13 @@ if str(_COMMON) not in sys.path:
 _SYS_CNT_TICKS_PER_US = 50
 _INSTALLED = False
 _LOCK = threading.Lock()
+_FEATURE_VARIANTS: dict[int, list[tuple[dict[str, Any], Any]]] = {}
+_FEATURE_PROGRAM_KEYS: dict[str, list[str]] = {}
+_FEATURE_PROGRAM_VALUES: dict[str, list[dict[str, Any]]] = {}
+_FEATURE_PROGRAM_VARIANT_OBJECTS: dict[int, dict[str, Any]] = {}
+_RANK_CALLABLE_VARIANTS: dict[int, dict[int, Any]] = {}
+_RANK_DISPATCH_INSTALLED = False
+_ASSEMBLY_CONTEXT = threading.local()
 _MEMORY_LOCK = threading.RLock()
 _MEMORY_PHASE: str | None = None
 _MEMORY_PHASE_BYTES = 0
@@ -44,11 +51,31 @@ class NativeDelayHookError(RuntimeError):
     pass
 
 
+class _RankedCallableHandle:
+    def __init__(self, handles: dict[int, Any]) -> None:
+        if not handles:
+            raise NativeDelayHookError("ranked callable has no handles")
+        self.handles = dict(handles)
+
+    def for_worker(self, worker: int | None) -> Any:
+        if worker is None:
+            raise NativeDelayHookError("ranked callable requires an explicit worker")
+        try:
+            return self.handles[int(worker)]
+        except KeyError as error:
+            raise NativeDelayHookError(
+                f"ranked callable has no handle for worker {worker}; ranks={sorted(self.handles)}"
+            ) from error
+
+
 class _MemoryProfile:
     def __init__(self, manifest: dict[str, Any]):
         if manifest.get("schema_version") != 1 or manifest.get("strict_ready") is not True:
             raise NativeDelayHookError("native delay requires a strict-ready schema-v1 memory profile")
         self._models = {str(model["operation"]): model for model in manifest.get("models", [])}
+        self.runtime_identity = manifest.get("runtime_identity")
+        self.allocation_domains = manifest.get("allocation_domains")
+        self.support_domain = manifest.get("support_domain")
         footprint = manifest.get("footprint_model")
         if not isinstance(footprint, dict) or footprint.get("strict_ready") is not True:
             raise NativeDelayHookError("memory profile has no strict exact footprint model")
@@ -198,7 +225,7 @@ class _VirtualMemoryController:
                 raise NativeDelayHookError("virtual allocation returned an invalid reserved range")
             audit = {
                 "schema_version": 1,
-                "event": "native_delay_virtual_allocation",
+                "event": "sleep_virtual_allocation",
                 "operation": operation,
                 "logical_bytes": byte_count,
                 "virtual_address": int(observed["virtual_address"]),
@@ -255,6 +282,7 @@ def _exact_memory_info(
     actual_total: int,
     committed: int,
     baseline: int,
+    excluded_physical_bytes: int = 0,
 ) -> tuple[int, int]:
     if actual_total != profile.native_total_bytes:
         raise NativeDelayHookError(
@@ -275,7 +303,13 @@ def _exact_memory_info(
         )
     modeled_used = profile.driver_visible_non_kv_bytes + allocation_delta
     physical_used = actual_total - actual_free
-    logical_used = max(modeled_used, physical_used)
+    if excluded_physical_bytes < 0 or excluded_physical_bytes > physical_used:
+        raise NativeDelayHookError(
+            f"invalid excluded simulator physical memory {excluded_physical_bytes}; "
+            f"device reports {physical_used} used bytes"
+        )
+    admission_physical_used = physical_used - excluded_physical_bytes
+    logical_used = max(modeled_used, admission_physical_used)
     if logical_used > profile.native_total_bytes:
         raise NativeDelayHookError(
             f"native-delay logical memory {logical_used} exceeds exact total "
@@ -285,12 +319,10 @@ def _exact_memory_info(
 
 
 def _install_virtual_model_memory(profile: _MemoryProfile, model: dict[str, Any] | None) -> None:
-    from model_adapter import load_runner_class
+    from model_adapter import load_bridge_module, load_runner_class
     from pypto.runtime.runtime_base import Worker
 
     from pypto.runtime import distributed_runner
-
-    model_runner = load_runner_class(model)
 
     control_raw = os.environ.get("PYPTO_NATIVE_DELAY_VMEM_CONTROL", "").strip()
     audit_raw = os.environ.get("PYPTO_NATIVE_DELAY_MEMORY_AUDIT", "").strip()
@@ -299,6 +331,26 @@ def _install_virtual_model_memory(profile: _MemoryProfile, model: dict[str, Any]
     controller = _VirtualMemoryController(Path(control_raw), Path(audit_raw))
     original_alloc_tensor = Worker.alloc_tensor
     original_memory_info = distributed_runner.DistributedWorker.device_memory_info
+
+    adapter = load_bridge_module()
+    bridge = getattr(adapter, "install_virtual_memory", None) if adapter else None
+    if callable(bridge):
+        bridge(
+            profile=profile,
+            model=model,
+            controller=controller,
+            worker_class=Worker,
+            distributed_worker_class=distributed_runner.DistributedWorker,
+            original_alloc_tensor=original_alloc_tensor,
+            original_memory_info=original_memory_info,
+            exact_memory_info=_exact_memory_info,
+            shape_nbytes=_shape_nbytes,
+            compensate_duration=_compensate_memory_duration,
+            memory_audit_path=Path(audit_raw),
+        )
+        return
+
+    model_runner = load_runner_class(model)
     original_materialize_static = model_runner._materialize_static_tensors
     original_alloc_kv_with_retry = model_runner._alloc_kv_cache_with_retry
 
@@ -404,7 +456,165 @@ def _load_plan() -> tuple[dict[str, Any], str]:
         raise NativeDelayHookError("native delay requires an a2a3 sleep plan")
     if not data.get("coverage", {}).get("runtime_stub_ready", False):
         raise NativeDelayHookError("native delay plan is not runtime-stub-ready")
+    if not data.get("coverage", {}).get("strict_ready", False):
+        allowed = os.environ.get("PYPTO_NATIVE_DELAY_ALLOW_NON_STRICT", "") == "1"
+        allowed = allowed or os.environ.get("PYPTO_TIMEWARP_STRICT", "1") == "0"
+        if not allowed:
+            raise NativeDelayHookError("non-strict replacement plan requires an explicit diagnostic opt-in")
     return data, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _normalize_variant_features(
+    program: str, features: dict[str, Any]
+) -> dict[str, Any]:
+    from model_adapter import load_bridge_module
+
+    adapter = load_bridge_module()
+    normalizer = getattr(adapter, "normalize_sleep_features", None) if adapter else None
+    return dict(features) if not callable(normalizer) else dict(normalizer(program, features))
+
+
+def _dispatch_variant_features(
+    variants: list[dict[str, Any]], requested: dict[str, int]
+) -> tuple[dict[str, Any] | None, str]:
+    """Resolve a registered callable inside the measured numeric domain.
+
+    The callable clone is a compiled proxy; task durations are still selected by
+    the latency model. Numeric dispatch dimensions may use the nearest measured
+    clone only when every requested value is inside the measured range.
+    """
+    if not variants or not requested:
+        return None, "missing"
+    usable = [
+        features
+        for features in variants
+        if all(name in features for name in requested)
+    ]
+    if not usable:
+        return None, "missing"
+    categorical = [
+        name
+        for name, value in requested.items()
+        if isinstance(value, bool) or not isinstance(value, (int, float))
+    ]
+    usable = [
+        item for item in usable
+        if all(item[name] == requested[name] for name in categorical)
+    ]
+    if not usable:
+        return None, "categorical"
+    numeric_requested = {
+        name: value for name, value in requested.items() if name not in categorical
+    }
+    exact = [
+        item for item in usable
+        if all(item[name] == value for name, value in requested.items())
+    ]
+    if len(exact) == 1:
+        return exact[0], "exact"
+    if len(exact) > 1:
+        return None, "ambiguous"
+    for name, value in numeric_requested.items():
+        values = [item[name] for item in usable]
+        if not all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in values):
+            return None, "categorical"
+        if value < min(values) or value > max(values):
+            return None, "extrapolation"
+    if not numeric_requested:
+        return None, "ambiguous"
+    spans = {
+        name: max(max(float(item[name]) for item in usable) - min(float(item[name]) for item in usable), 1.0)
+        for name in numeric_requested
+    }
+    ranked = sorted(
+        usable,
+        key=lambda item: (
+            sum(((float(item[name]) - float(value)) / spans[name]) ** 2 for name, value in numeric_requested.items()),
+            _feature_key(item),
+        ),
+    )
+    return ranked[0], "bounded_nearest"
+
+
+def _feature_key(features: dict[str, Any]) -> str:
+    return json.dumps(features, sort_keys=True, separators=(",", ":"))
+
+
+def _append_json_record(path: Path, record: dict[str, Any]) -> None:
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    with _LOCK, path.open("a", encoding="ascii") as stream:
+        stream.write(line)
+
+
+def _install_feature_dispatch(
+    models: dict[str, dict[int, dict[str, Any]]],
+    audit_path: Path,
+    plan_sha256: str,
+) -> None:
+    from model_adapter import load_bridge_module
+
+    adapter = load_bridge_module()
+    bridge = getattr(adapter, "install_sleep_dispatch", None) if adapter else None
+    if not callable(bridge):
+        raise NativeDelayHookError(
+            "model adapter must define install_sleep_dispatch for feature dispatch"
+        )
+    bridge(
+        models=models,
+        audit_path=audit_path,
+        plan_sha256=plan_sha256,
+        assembly_context=_ASSEMBLY_CONTEXT,
+        feature_program_keys=_FEATURE_PROGRAM_KEYS,
+        feature_program_values=_FEATURE_PROGRAM_VALUES,
+        feature_program_variant_objects=_FEATURE_PROGRAM_VARIANT_OBJECTS,
+        normalize_features=_normalize_variant_features,
+        feature_key=_feature_key,
+        select_features=_dispatch_variant_features,
+        append_record=_append_json_record,
+        program_from_path=_program_from_path,
+        error_type=NativeDelayHookError,
+    )
+
+
+def _install_rank_callable_dispatch() -> None:
+    global _RANK_DISPATCH_INSTALLED
+    if _RANK_DISPATCH_INSTALLED:
+        return
+    from pypto.runtime import distributed_runner
+
+    original_register = distributed_runner._register_callables
+    original_submit = distributed_runner._submit_chip
+
+    def register_callables(w, sub_worker_fns, chip_callables):
+        if not any(id(callable_obj) in _RANK_CALLABLE_VARIANTS for callable_obj in chip_callables.values()):
+            return original_register(w, sub_worker_fns, chip_callables)
+        sub_ids = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
+        chip_cids = distributed_runner._ChipCallables()
+        for name, callable_obj in chip_callables.items():
+            variants = _RANK_CALLABLE_VARIANTS.get(id(callable_obj))
+            if variants is None:
+                chip_cids[name] = w.register(callable_obj)
+                continue
+            chip_cids[name] = _RankedCallableHandle(
+                {
+                    rank: w.register(variant)
+                    for rank, variant in sorted(variants.items())
+                }
+            )
+        if isinstance(chip_callables, distributed_runner._ChipCallables):
+            chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
+        return sub_ids, chip_cids
+
+    def submit_chip(orch, callable_id, task_args, config, worker):
+        if isinstance(callable_id, _RankedCallableHandle):
+            if worker is None:
+                raise NativeDelayHookError("ranked callable dispatch is not rank-bound")
+            callable_id = callable_id.for_worker(int(worker))
+        return original_submit(orch, callable_id, task_args, config, worker)
+
+    distributed_runner._register_callables = register_callables
+    distributed_runner._submit_chip = submit_chip
+    _RANK_DISPATCH_INSTALLED = True
 
 
 def _program_models(plan: dict[str, Any]) -> dict[str, dict[int, dict[str, Any]]]:
@@ -415,6 +625,23 @@ def _program_models(plan: dict[str, Any]) -> dict[str, dict[int, dict[str, Any]]
         duration = float(entry["duration_us"])
         if not math.isfinite(duration) or duration < 0:
             raise NativeDelayHookError(f"invalid duration for {program}:{func_id}")
+        rank_variants = list(entry.get("rank_variants", []))
+        if rank_variants:
+            ranks = [int(variant.get("chip_rank", -1)) for variant in rank_variants]
+            if sorted(ranks) != list(range(len(ranks))) or len(ranks) != len(set(ranks)):
+                raise NativeDelayHookError(
+                    f"invalid rank coverage for {program}:{func_id}: {sorted(ranks)}"
+                )
+            for variant in rank_variants:
+                if str(variant.get("program")) != program or int(variant.get("func_id", -1)) != func_id:
+                    raise NativeDelayHookError(
+                        f"rank variant identity mismatch for {program}:{func_id}"
+                    )
+                rank_duration = float(variant.get("duration_us", -1))
+                if not math.isfinite(rank_duration) or rank_duration < 0:
+                    raise NativeDelayHookError(
+                        f"invalid rank duration for {program}:{func_id}: {variant!r}"
+                    )
         existing = programs.setdefault(program, {}).get(func_id)
         if existing is not None:
             same_duration = math.isclose(
@@ -423,7 +650,8 @@ def _program_models(plan: dict[str, Any]) -> dict[str, dict[int, dict[str, Any]]
             same_controls = existing.get("control_outputs", []) == entry.get(
                 "control_outputs", []
             )
-            if not same_duration or not same_controls:
+            same_ranks = existing.get("rank_variants", []) == entry.get("rank_variants", [])
+            if not same_duration or not same_controls or not same_ranks:
                 raise NativeDelayHookError(
                     f"func_id collision for {program}:{func_id}; one child needs one model"
                 )
@@ -435,6 +663,17 @@ def _program_models(plan: dict[str, Any]) -> dict[str, dict[int, dict[str, Any]]
 
 
 def _program_from_path(path: Path, programs: dict[str, Any]) -> str:
+    next_levels = path / "next_levels"
+    if next_levels.is_dir():
+        names = [
+            child.name
+            for child in next_levels.iterdir()
+            if child.is_dir()
+            and (child / "kernel_config.py").is_file()
+            and child.name in programs
+        ]
+        if len(names) == 1:
+            return names[0]
     for parent in (path, *path.parents):
         sidecar = parent / "dispatch_program.json"
         if not sidecar.is_file():
@@ -447,6 +686,28 @@ def _program_from_path(path: Path, programs: dict[str, Any]) -> str:
             value = str(data.get(key, ""))
             if value in programs:
                 return value
+    basename = path.name.lower()
+    aliases: dict[str, set[str]] = {}
+    for program in programs:
+        normalized = program.lower()
+        names = {normalized}
+        if normalized.endswith("_fwd"):
+            names.add(normalized[:-4])
+        aliases[program] = names
+    matches = sorted(
+        program
+        for program, names in aliases.items()
+        if any(
+            re.search(rf"(?:^|_){re.escape(alias)}(?:_|$)", basename)
+            for alias in names
+        )
+    )
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise NativeDelayHookError(
+            f"ambiguous artifact {path} matches programs {matches}"
+        )
     for part in reversed(path.parts):
         if part in programs:
             return part
@@ -471,6 +732,17 @@ def _load_kernel_config(work_dir: Path) -> list[dict[str, Any]]:
 
 
 def _control_source(outputs: list[dict[str, Any]]) -> str:
+    from model_adapter import load_bridge_module
+
+    adapter = load_bridge_module()
+    if adapter is not None:
+        builder = getattr(adapter, "sleep_control_source", None)
+        if callable(builder):
+            source = builder(outputs)
+            if source is not None:
+                if not isinstance(source, str):
+                    raise NativeDelayHookError("model adapter sleep_control_source must return str or None")
+                return source
     lines: list[str] = []
     for output in outputs:
         if output.get("strategy") != "constant_token" or "arg_index" not in output:
@@ -502,76 +774,58 @@ def _control_source(outputs: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _block_delay_source(entry: dict[str, Any], default_ticks: int) -> str:
-    raw = entry.get("block_duration_us_by_subslot", {})
-    vectors = {
-        str(slot): [
-            max(0, round(float(duration) * _SYS_CNT_TICKS_PER_US))
-            for duration in durations
-        ]
-        for slot, durations in raw.items()
-        if durations
-    }
-    if not vectors:
-        return f"""
+def _scalar_delay_source(default_ticks: int, pre_wait: str = "") -> str:
+    return f"""
     const uint64_t started_at = get_sys_cnt();
+{pre_wait}
     while (get_sys_cnt() - started_at < {default_ticks}ULL) {{
         __asm__ volatile("" ::: "memory");
     }}
 """
 
-    def branches(ticks: list[int], indent: str, low: int = 0) -> list[str]:
-        if len(ticks) == 1:
-            return [
-                f"{indent}if (block_idx == {low}) target_ticks = {ticks[0]}ULL;"
-            ]
-        middle = len(ticks) // 2
-        split = low + middle
-        return [
-            f"{indent}if (block_idx < {split}) {{",
-            *branches(ticks[:middle], indent + "    ", low),
-            f"{indent}}} else {{",
-            *branches(ticks[middle:], indent + "    ", split),
-            f"{indent}}}",
-        ]
 
-    lines = [
-        f"    uint64_t target_ticks = {default_ticks}ULL;",
-        "    const int32_t block_idx = get_block_idx(args);",
-    ]
-    if set(vectors) == {"AIV0", "AIV1"}:
-        lines.extend(
-            [
-                "    if (get_sub_block_id(args) == 0) {",
-                *branches(vectors["AIV0"], "        "),
-                "    } else {",
-                *branches(vectors["AIV1"], "        "),
-                "    }",
-            ]
+def _stub_source(
+    entry: dict[str, Any], *, zero_duration: bool, core_type: str = "aiv"
+) -> str:
+    if entry.get("fail_closed"):
+        return '''#include <cstdint>
+#include <cstdlib>
+#include <pto/pto-inst.hpp>
+#include "intrinsic.h"
+#include "tensor.h"
+
+#ifndef __gm__
+#define __gm__
+#endif
+#ifndef __aicore__
+#define __aicore__ [aicore]
+#endif
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t *) {
+    for (;;) {
+        __asm__ volatile("nop" ::: "memory");
+    }
+}
+'''
+    if entry.get("block_duration_us_by_subslot") or entry.get("block_duration_mapping"):
+        raise NativeDelayHookError(
+            "block-indexed durations are forbidden; duration inputs are kernel name and ordered input shapes only"
         )
-    elif len(vectors) == 1:
-        lines.extend(branches(next(iter(vectors.values())), "    "))
-    else:
-        return _block_delay_source(
-            {"block_duration_us_by_subslot": {}}, default_ticks
-        )
-    lines.extend(
-        [
-            "    const uint64_t started_at = get_sys_cnt();",
-            "    while (get_sys_cnt() - started_at < target_ticks) {",
-            '        __asm__ volatile("" ::: "memory");',
-            "    }",
-        ]
-    )
-    return "\n".join(lines) + "\n"
-
-
-def _stub_source(entry: dict[str, Any], *, zero_duration: bool) -> str:
+    controls = _control_source(list(entry.get("control_outputs", [])))
     duration_us = 0.0 if zero_duration else float(entry["duration_us"])
     ticks = max(0, round(duration_us * _SYS_CNT_TICKS_PER_US))
-    delay = _block_delay_source(entry, ticks) if ticks else ""
-    controls = _control_source(list(entry.get("control_outputs", [])))
-    body = f"{delay}{controls}"
+    if zero_duration and not controls:
+        ticks = 0
+    barrier = "    pipe_barrier(PIPE_ALL);" if controls else ""
+    pre_wait = "\n".join(value for value in (controls.rstrip(), barrier) if value)
+    delay = _scalar_delay_source(ticks, pre_wait) if ticks else ""
+    body = (
+        delay
+        if ticks
+        else pre_wait
+        if pre_wait
+        else '    __asm__ volatile("nop" ::: "memory");'
+    )
     return f'''#include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "intrinsic.h"
@@ -586,7 +840,6 @@ def _stub_source(entry: dict[str, Any], *, zero_duration: bool) -> str:
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {{
 {body}
-    pipe_barrier(PIPE_ALL);
 }}
 '''
 
@@ -602,14 +855,14 @@ def _compile_stub(
 ) -> bytes:
     from pypto.runtime.elf_parser import extract_text_section
 
-    source = _stub_source(entry, zero_duration=zero_duration)
+    source = _stub_source(entry, zero_duration=zero_duration, core_type=core_type)
     identity = hashlib.sha256(
         (source + "\0" + core_type + "\0" + runtime_name).encode("utf-8")
     ).hexdigest()
     root = Path(
         os.environ.get(
             "PYPTO_NATIVE_DELAY_STUB_CACHE",
-            str(Path(tempfile.gettempdir()) / "pypto-native-delay-stubs"),
+            str(Path(tempfile.gettempdir()) / "pypto-sleep-a2a3-stubs"),
         )
     ).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -617,64 +870,113 @@ def _compile_stub(
     binary_path = root / f"{identity}.bin"
     with _LOCK:
         if binary_path.is_file():
-            return binary_path.read_bytes()
+            cached = binary_path.read_bytes()
+            if cached:
+                return cached
+            binary_path.unlink()
         source_path.write_text(source, encoding="ascii")
-    raw = compiler.compile_incore(
-        str(source_path),
-        core_type=core_type,
-        pto_isa_root=pto_isa_root,
-        runtime_name=runtime_name,
-        build_dir=str(root),
-    )
-    binary = extract_text_section(raw)
-    with _LOCK:
-        if not binary_path.is_file():
-            temporary = binary_path.with_name(
-                f"{binary_path.name}.{threading.get_ident()}.tmp"
+        raw = compiler.compile_incore(
+            str(source_path),
+            core_type=core_type,
+            pto_isa_root=pto_isa_root,
+            runtime_name=runtime_name,
+            build_dir=str(root),
+        )
+        binary = extract_text_section(raw)
+        if not binary:
+            raise NativeDelayHookError(
+                f"compiler produced an empty replacement binary: identity={identity}"
             )
-            temporary.write_bytes(binary)
-            os.replace(temporary, binary_path)
-    return binary
+        temporary = binary_path.with_name(
+            f"{binary_path.name}.{threading.get_ident()}.tmp"
+        )
+        temporary.write_bytes(binary)
+        os.replace(temporary, binary_path)
+        return binary
+
+
+def _install_graph_budget(path: Path, audit_path: Path, sleep_plan_sha256: str) -> None:
+    from model_adapter import load_bridge_module
+
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise NativeDelayHookError(f"cannot load graph model plan: {error}") from error
+    adapter = load_bridge_module()
+    bridge = getattr(adapter, "install_sleep_graph_budget", None) if adapter else None
+    if not callable(bridge):
+        raise NativeDelayHookError(
+            "measured graph budget requires an explicit model adapter bridge"
+        )
+    bridge(
+        plan=plan,
+        graph_plan_path=path,
+        graph_plan_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        sleep_plan_sha256=sleep_plan_sha256,
+        audit_path=audit_path,
+        append_record=_append_json_record,
+    )
 
 
 def _install_graph_timing(path: Path) -> None:
-    from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
+    from model_adapter import load_bridge_module
 
-    original_run_l3 = L3DispatchMixin._run_l3
-    records: list[dict[str, Any]] = []
-
-    def flush_records() -> None:
-        with _LOCK:
-            if not records:
-                return
-            lines = "".join(
-                json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
-                for record in records
-            )
-            records.clear()
-        with path.open("a", encoding="ascii") as stream:
-            stream.write(lines)
-
-    def run_l3(self, callable_spec, *args, config=None):
-        started_at = time.perf_counter_ns()
-        try:
-            return original_run_l3(self, callable_spec, *args, config=config)
-        finally:
-            records.append(
-                {
-                    "event": "native_delay_graph_wall",
-                    "program": str(callable_spec.name),
-                    "wall_us": (time.perf_counter_ns() - started_at) / 1000.0,
-                }
-            )
-
-    atexit.register(flush_records)
-    L3DispatchMixin._run_l3 = run_l3
+    adapter = load_bridge_module()
+    bridge = getattr(adapter, "install_sleep_graph_timing", None) if adapter else None
+    if not callable(bridge):
+        raise NativeDelayHookError(
+            "model adapter must define install_sleep_graph_timing when graph timing is enabled"
+        )
+    bridge(
+        path=path,
+        feature_program_values=_FEATURE_PROGRAM_VALUES,
+        select_features=_dispatch_variant_features,
+    )
 
 
 def _parent_binary(callable_obj: Any) -> bytes:
     size = int(callable_obj.binary_size)
     return ctypes.string_at(int(callable_obj.buffer_ptr()) + _HEADER_SIZE, size)
+
+
+def _fnv1a64(data: bytes) -> int:
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def _callable_fingerprint(callable_obj: Any) -> dict[str, Any]:
+    buffer_size = int(callable_obj.buffer_size())
+    raw = ctypes.string_at(int(callable_obj.buffer_ptr()), buffer_size)
+    children: list[dict[str, Any]] = []
+    for index in range(int(callable_obj.child_count)):
+        func_id = int(callable_obj.child_func_id(index))
+        binary_size = int(callable_obj.child(index).binary_size)
+        binary_offset = _HEADER_SIZE + int(callable_obj.child_offset(index)) + 192
+        binary = raw[binary_offset : binary_offset + binary_size]
+        if len(binary) != binary_size:
+            raise NativeDelayHookError(
+                f"callable child {func_id} binary exceeds buffer: "
+                f"offset={binary_offset} size={binary_size} buffer={buffer_size}"
+            )
+        children.append(
+            {
+                "func_id": func_id,
+                "child_offset": int(callable_obj.child_offset(index)),
+                "binary_offset": binary_offset,
+                "binary_size": binary_size,
+                "binary_sha256": hashlib.sha256(binary).hexdigest(),
+                "binary_fnv1a64": f"0x{_fnv1a64(binary):016x}",
+                "resolved_addr_before_device_patch": 0,
+            }
+        )
+    return {
+        "buffer_size": buffer_size,
+        "buffer_fnv1a64": f"0x{_fnv1a64(raw):016x}",
+        "children": children,
+    }
 
 
 def _record_replacement(
@@ -683,17 +985,24 @@ def _record_replacement(
     plan_sha256: str,
     replacements: list[dict[str, Any]],
     omitted_func_ids: list[int],
+    preserved_func_ids: list[int] | None,
     zero: bool,
+    callable_fingerprint: dict[str, Any] | None = None,
 ) -> None:
     record = {
         "schema_version": 1,
-        "event": "native_delay_callable_replaced",
+        "event": "sleep_callable_replaced",
         "program": program,
         "plan_sha256": plan_sha256,
         "zero_duration": zero,
         "replacements": replacements,
-        "unregistered_unmodeled_func_ids": omitted_func_ids,
+        "unregistered_unmodeled_func_ids": sorted(
+            set(omitted_func_ids) - set(preserved_func_ids or [])
+        ),
+        "preserved_real_func_ids": sorted(preserved_func_ids or []),
     }
+    if callable_fingerprint is not None:
+        record["callable_fingerprint"] = callable_fingerprint
     line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
     with _LOCK, path.open("a", encoding="ascii") as stream:
         stream.write(line)
@@ -708,6 +1017,11 @@ def install() -> None:
     plan, plan_sha256 = _load_plan()
     memory_profile = _load_memory_profile()
     models = _program_models(plan)
+    preserved_by_program: dict[str, set[int]] = {}
+    for value in plan.get("coverage", {}).get("preserved_compiled_callable_ids", []):
+        program, separator, func_id = str(value).partition(":")
+        if separator:
+            preserved_by_program.setdefault(program, set()).add(int(func_id))
     audit_raw = os.environ.get("PYPTO_NATIVE_DELAY_AUDIT", "").strip()
     if not audit_raw:
         raise NativeDelayHookError("PYPTO_NATIVE_DELAY_AUDIT is required")
@@ -719,6 +1033,16 @@ def install() -> None:
     from pypto.runtime.task_interface import ChipCallable, CoreCallable
 
     from pypto.runtime import device_runner
+
+    runtime_lib_dir = os.environ.get("PYPTO_NATIVE_DELAY_RUNTIME_LIB_DIR", "").strip()
+    if runtime_lib_dir:
+        from simpler_setup import runtime_builder
+
+        custom_lib = Path(runtime_lib_dir).resolve()
+        expected = custom_lib / "a2a3" / "onboard" / "tensormap_and_ringbuffer" / "libhost_runtime.so"
+        if not expected.is_file():
+            raise NativeDelayHookError(f"custom a2a3 runtime is incomplete: {expected}")
+        runtime_builder.RuntimeBuilder._LIB_DIR = custom_lib
 
     original_assemble = device_runner._compile_and_assemble
 
@@ -753,14 +1077,16 @@ def install() -> None:
         compiler = KernelCompiler(platform="a2a3")
         pto_isa_root = ensure_pto_isa_root()
 
-        def compile_child(index: int) -> tuple[int, Any, dict[str, Any]]:
+        def compile_child(
+            index: int, entry_override: dict[str, Any] | None = None
+        ) -> tuple[int, Any, dict[str, Any]]:
             func_id = child_ids[index]
             child = callable_obj.child(index)
             signature = [child.sig(i) for i in range(int(child.sig_count))]
             core_type = core_types.get(func_id)
             if core_type not in {"aic", "aiv"}:
                 raise NativeDelayHookError(f"missing core type for {program}:{func_id}")
-            entry = per_func[func_id]
+            entry = per_func[func_id] if entry_override is None else entry_override
             binary = _compile_stub(
                 entry,
                 core_type,
@@ -769,21 +1095,15 @@ def install() -> None:
                 runtime_name,
                 zero_duration=zero_duration,
             )
+            if not binary:
+                raise NativeDelayHookError(
+                    f"compiled replacement is empty for {program}:{func_id}"
+                )
             replacement = CoreCallable.build(signature=signature, binary=binary)
             audit = {
                 "func_id": func_id,
                 "core_type": core_type,
                 "duration_us": 0.0 if zero_duration else float(entry["duration_us"]),
-                "block_duration_counts_by_subslot": (
-                    {}
-                    if zero_duration
-                    else {
-                        str(slot): len(values)
-                        for slot, values in entry.get(
-                            "block_duration_us_by_subslot", {}
-                        ).items()
-                    }
-                ),
                 "modeled": True,
                 "binary_sha256": hashlib.sha256(binary).hexdigest(),
             }
@@ -791,24 +1111,181 @@ def install() -> None:
 
         with ThreadPoolExecutor(max_workers=min(16, len(modeled_indices) or 1)) as executor:
             compiled = list(executor.map(compile_child, modeled_indices))
-        replacement_callable = ChipCallable.build(
-            signature=[callable_obj.sig(i) for i in range(int(callable_obj.sig_count))],
-            func_name=callable_obj.func_name,
-            binary=_parent_binary(callable_obj),
-            children=[(func_id, child) for func_id, child, _ in compiled],
-            config_name=callable_obj.config_name,
+        compiled_by_func_id = {func_id: child for func_id, child, _ in compiled}
+
+        def make_callable(children_by_func_id: dict[int, Any]) -> Any:
+            return ChipCallable.build(
+                signature=[callable_obj.sig(i) for i in range(int(callable_obj.sig_count))],
+                func_name=callable_obj.func_name,
+                binary=_parent_binary(callable_obj),
+                children=[
+                    (
+                        func_id,
+                        children_by_func_id.get(func_id, callable_obj.child(index)),
+                    )
+                    for index, func_id in enumerate(child_ids)
+                ],
+                config_name=callable_obj.config_name,
+            )
+
+        replacement_callable = make_callable(compiled_by_func_id)
+
+        rank_sets = {
+            tuple(sorted(int(variant["chip_rank"]) for variant in entry.get("rank_variants", [])))
+            for entry in per_func.values()
+            if entry.get("rank_variants")
+        }
+        if len(rank_sets) > 1:
+            raise NativeDelayHookError(
+                f"inconsistent rank variants for {program}: {sorted(rank_sets)}"
+            )
+        rank_ids = next(iter(rank_sets), tuple())
+
+        def rank_entry(func_id: int, rank: int) -> dict[str, Any]:
+            variants = per_func[func_id].get("rank_variants", [])
+            if not variants:
+                return per_func[func_id]
+            matches = [
+                variant
+                for variant in variants
+                if int(variant.get("chip_rank", -1)) == rank
+            ]
+            if len(matches) != 1:
+                raise NativeDelayHookError(
+                    f"{program}:{func_id} has {len(matches)} models for rank {rank}"
+                )
+            return matches[0]
+
+        rank_children: dict[int, dict[int, Any]] = {}
+        if rank_ids:
+            for rank in rank_ids:
+                with ThreadPoolExecutor(max_workers=min(16, len(modeled_indices) or 1)) as executor:
+                    rank_compiled = list(
+                        executor.map(
+                            lambda index, rank=rank: compile_child(
+                                index, rank_entry(child_ids[index], rank)
+                            ),
+                            modeled_indices,
+                        )
+                    )
+                children = {func_id: child for func_id, child, _ in rank_compiled}
+                rank_children[rank] = children
+            _RANK_CALLABLE_VARIANTS[id(replacement_callable)] = {
+                rank: make_callable(children) for rank, children in rank_children.items()
+            }
+
+        variant_keys = sorted(
+            {
+                _feature_key(
+                    _normalize_variant_features(
+                        program, dict(features)
+                    )
+                )
+                for entry in per_func.values()
+                for variant in entry.get("feature_variants", [])
+                for features in [variant.get("features", {})]
+                if features
+            }
         )
+        variants: list[tuple[dict[str, Any], Any]] = []
+        for variant_key in variant_keys:
+            features = json.loads(variant_key)
+            variant_indices = [
+                index
+                for index, func_id in enumerate(child_ids)
+                if func_id in per_func
+                and any(
+                    _feature_key(
+                        _normalize_variant_features(
+                            program, dict(item.get("features", {}))
+                        )
+                    )
+                    == variant_key
+                    for item in per_func[func_id].get("feature_variants", [])
+                )
+            ]
+            if not variant_indices:
+                continue
+            def variant_entry(func_id: int, rank: int | None = None) -> dict[str, Any]:
+                base = per_func[func_id] if rank is None else rank_entry(func_id, rank)
+                for item in base.get("feature_variants", []):
+                    normalized = _normalize_variant_features(
+                        program, dict(item.get("features", {}))
+                    )
+                    if _feature_key(normalized) == variant_key:
+                        return {
+                            **base,
+                            **item,
+                            "features": normalized,
+                            "feature_variants": [],
+                        }
+                if rank is not None and base.get("feature_variants"):
+                    raise NativeDelayHookError(
+                        f"no feature variant for {program}:{func_id}:rank{rank}: {features}"
+                    )
+                return {**base, "feature_variants": []}
+            with ThreadPoolExecutor(max_workers=min(16, len(variant_indices))) as executor:
+                variant_compiled = list(
+                    executor.map(
+                        lambda index: compile_child(index, variant_entry(child_ids[index])),
+                        variant_indices,
+                    )
+                )
+            variant_children = dict(compiled_by_func_id)
+            variant_children.update({func_id: child for func_id, child, _ in variant_compiled})
+            candidate_callable = make_callable(variant_children)
+            if rank_ids:
+                ranked_candidates: dict[int, Any] = {}
+                for rank in rank_ids:
+                    with ThreadPoolExecutor(max_workers=min(16, len(variant_indices))) as executor:
+                        rank_variant_compiled = list(
+                            executor.map(
+                                lambda index, rank=rank: compile_child(
+                                    index, variant_entry(child_ids[index], rank)
+                                ),
+                                variant_indices,
+                            )
+                        )
+                    children = dict(rank_children[rank])
+                    children.update(
+                        {func_id: child for func_id, child, _ in rank_variant_compiled}
+                    )
+                    ranked_candidates[rank] = make_callable(children)
+                _RANK_CALLABLE_VARIANTS[id(candidate_callable)] = ranked_candidates
+            variants.append((features, candidate_callable))
+        _FEATURE_VARIANTS[id(replacement_callable)] = variants
+        selected_key = getattr(_ASSEMBLY_CONTEXT, "key", None)
+        selected_callable = replacement_callable
+        if selected_key is not None:
+            for features, candidate in variants:
+                if _feature_key(features) == selected_key:
+                    selected_callable = candidate
+                    break
+            else:
+                raise NativeDelayHookError(
+                    f"no compiled feature variant for {program}: {selected_key}"
+                )
         _record_replacement(
             audit_path,
             program,
             plan_sha256,
             [audit for _, _, audit in compiled],
             omitted_func_ids,
+            sorted(preserved_by_program.get(program, set()) & set(omitted_func_ids)),
             zero_duration,
+            _callable_fingerprint(replacement_callable),
         )
-        return replacement_callable, runtime_name, runtime_config
+        return selected_callable, runtime_name, runtime_config
 
+    assemble._pypto_original_compile_and_assemble = original_assemble
     device_runner._compile_and_assemble = assemble
+    _install_rank_callable_dispatch()
+    _install_feature_dispatch(models, audit_path, plan_sha256)
+    graph_model_raw = os.environ.get(
+        "PYPTO_NATIVE_DELAY_GRAPH_MODEL_PLAN", ""
+    ).strip()
+    if graph_model_raw:
+        _install_graph_budget(Path(graph_model_raw).resolve(), audit_path, plan_sha256)
     graph_timing_raw = os.environ.get("PYPTO_NATIVE_DELAY_GRAPH_TIMING", "").strip()
     if graph_timing_raw:
         _install_graph_timing(Path(graph_timing_raw).resolve())

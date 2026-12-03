@@ -1,123 +1,89 @@
 ---
 name: pypto-profile
-description: 将 PyPTO/simpler native task graph、timing 和 memory evidence 规范化为 profile manifest。
+summary: 发现 PyPTO 执行面，采集 duration-free 控制流、kernel-shape duration、memory 和 traffic evidence，并生成可审计 manifest。
 ---
 
-# PyPTO Native Profile
+# PyPTO Profile
 
-本 skill 负责采集和导出 native evidence。调度单位是 outlined simpler task，不是 ACLNN 算子、DSL
-statement 或单个 physical SPMD block。采集必须使用与目标 serving 完全相同的 PyPTO/simpler 版本。
+本 skill 实现主流程阶段 1 和 2。采集单位是 outlined simpler child/kernel dispatch，不是 ACLNN、DSL statement、整个 request wall time或 physical SPMD block。
 
-## Native dispatch capture
+## 阶段 1：执行面发现
 
-```bash
-python .agents/skills/pypto-simulator/pypto-profile/scripts/run_serving_profile.py \
-  --output /tmp/capture --level 4 --npu-device 4 \
-  --program decode_program -- \
-  pypto-serving <native serving command>
+1. 固定 model/checkpoint/runtime/toolchain/topology identity。
+2. 通过 adapter 枚举 serving program、phase、lifecycle、scheduler feature、tensor role、control output 和 collective。
+3. 运行轻量 native discovery，获取每个 rank 的 compiled child、task/dependency、kernel identity、resource shape 和实际 feature。
+4. 导出 duration-free control manifest；duration profile 必须与它分离。
+5. 对 compiled but unexecuted child 运行静态 reachability audit。
+
+shared `pypto-serving` 使用 `run_serving_profile.py`；standalone runner 通过 `PYPTO_MODEL_ADAPTER_PATH` 使用 `run_standalone_workload.py`。通用 launcher 不按模型名分支。
+
+## 阶段 2：矩阵与 duration
+
+先按 `../references/profile-matrix-design.md` 生成 shape suite，再逐 cell 采集。每个 baseline cell至少三个独立 clean native workload；一次 dispatch 中多个 layer/task 不能增加 workload count。
+
+采集输出分为：
+
+- `profile_manifest.json`：control DAG、feature、kernel identity、provenance，无性能预测；
+- `kernel_profile.json`：原始 scalar kernel duration observations；
+- `coverage.json`：compiled、executed、modeled/preserved/missing 对照；
+- `collection_run.json`：环境、lease、rank、ordinal、source hash 和完整性。
+
+性能 observation identity 固定为：
+
+```text
+(kernel_name, ordered_input_shapes)
 ```
 
-`--capture-dispatch PROGRAM=ORDINAL` 可按 serving L3 call boundary 选择某一次 invocation，适合
-区分初始化、warmup 和 request graph：
+`ordered_input_shapes` 只取按参数 index 排序的 INPUT/INOUT shape。caller、program、rank、task/site、请求 Q/P/B、block index、output shape 和调用位置只作 provenance。
+
+## 通信
+
+profile/export 必须把 collective child 分类为：
+
+- data work：remote load/store、reduce、all-to-all dispatch/combine，可采 duration；
+- control primitive：wait/ready/notify/release/credit/barrier，保留语义但排除动态等待 duration；
+- opaque：无法拆分 data 与 wait，strict coverage 失败。
+
+rank-specific control output 可以影响功能分派，不能影响 scalar duration。
+
+## Memory
+
+memory evidence 独立于 kernel profile。使用 `run_memory_evidence.py` 采集 exact operation point 和 lifecycle：weight、KV、scratch、communication window、ring、staging、cache/COW、materialization。每个 operation point同样要求独立 workload 和 runtime identity；未测外推拒绝。
+
+## Traffic
+
+traffic 工具只定义最终请求数据集，不参与 duration fit：
 
 ```bash
-python .agents/skills/pypto-simulator/pypto-profile/scripts/run_serving_profile.py \
-  --output /tmp/capture --level 4 --npu-device 4 \
-  --capture-dispatch prefill_program=2 -- \
-  pypto-serving <native serving command>
+python scripts/compile_traffic_contract.py --manifest workload.json --output contract.json
+python scripts/materialize_standalone_traffic.py \
+  --contract contract.json --case CASE --requests-output requests.json \
+  --prompt-token-id TOKEN_ID --model MODEL_ID
 ```
 
-ordinal bootstrap 会生成完整 executable child artifact，目标 ordinal 才执行 level-4 capture。
-`--bypass-program` 只用于诊断；旁路 program 不属于 NPU measurement，也不能进入 latency model。
+contract 固定 seed、arrival、shape、completion 和 topology。ragged input/output、wave exit churn、fixed-QPS、Poisson、burst 和 trace replay都应先物化为 deterministic requests。
 
-`--npu-device` 运行期间只读轮询 `npu-smi info -t proc-mem`，记录 observed PID。出现多个 NPU
-PID 或 telemetry error 时将 collection 标记失败，不终止外部进程。不能使用容器 PID namespace 或
-进程组归属判断 host PID。正式采集前必须保证目标卡连续 60 秒无进程。
+## Fail-closed 条件
 
-有效 collection 会写入：
+- rank/lease/DFX sidecar 不完整；
+- duration 与 dispatch identity 无法关联；
+- kernel input 参数顺序未知；
+- control primitive wall time 混入 performance sample；
+- workload_id 重复冒充独立采集；
+- feature/control ABI 依赖猜测；
+- compiled child 无 modeled/preserved/unreachable 分类；
+- topology 或 environment identity 漂移；
+- artifact 空间不足。
 
-- `capture_config.json`；
-- `collection_run.json`，包含 child return code、monitor error、observed PID 和污染状态；
-- executable child artifacts；
-- level-4 DFX output。
+## 主要脚本
 
-## Runtime profile export
+- `install_serving_profile_hook.py`：shared runner hook；
+- `run_serving_profile.py`：shared serving capture；
+- `run_standalone_workload.py`：standalone capture/workload；
+- `export_runtime_profile.py`：导出 normalized/separated manifests；
+- `migrate_scalar_kernel_profile.py`：旧 observation 匿名迁移到 scalar contract；
+- `build_traffic_evidence.py`：聚合独立 native traffic evidence；
+- `unattended_dynamic_discovery.py`：dynamic traffic discovery；
+- `run_memory_evidence.py`：memory operation/lifecycle evidence。
 
-```bash
-python .agents/skills/pypto-simulator/pypto-profile/scripts/export_runtime_profile.py \
-  --capture-dir /tmp/capture/build/program/dfx_outputs/rank0/d4 \
-  --model-family example --model-id example-1 --phase decode \
-  --program decode_program --features-json /tmp/features.json \
-  --require-level4 --output /tmp/profile
-```
-
-导出器通过 `deps.json` 连接 task timing，保留：
-
-- task predecessor；
-- AIC/AIV/MIX subslot；
-- resource shape、block count；
-- callable identity；
-- control output metadata；
-- 每个 epoch 的 sorted physical-block duration distribution；
-- source `workload_id` 和 capture role。
-
-必须提供的 native evidence 包括 `deps.json`、`chip_swimlane_records.json`、`name_map*.json` 和
-`dispatch_identity*.json` / `dispatch_program*.json`。字段不能靠字符串猜测。动态 feature 只有在
-args dump 或 dispatch-specific evidence 证明后才能写入 `--features-json`。
-
-## Exact memory profile
-
-Task profile 和 memory profile 分开生成。memory evidence 必须来自独立 native workload，记录：
-
-- exact static weight tensor bytes；
-- exact KV page count、page bytes 和 total bytes；
-- `total_bytes`、`free_bytes`、driver-visible non-KV bytes；
-- simpler committed bytes；
-- weight/KV/materialization phase duration。
-
-```bash
-python .agents/skills/pypto-simulator/pypto-profile/scripts/run_memory_evidence.py \
-  --output /tmp/memory-evidence.jsonl --workload-id memory-a -- \
-  python .agents/skills/pypto-simulator/pypto-emulate/scripts/run_validation_workload.py \
-  --output /tmp/requests.jsonl --warmup-requests 0 --requests 1 -- \
-  pypto-serving <native serving command>
-
-python .agents/skills/pypto-simulator/pypto-profile/scripts/export_memory_profile.py \
-  --log /tmp/native-a.log --log /tmp/native-b.log --log /tmp/native-c.log \
-  --evidence /tmp/memory-evidence-a.jsonl \
-  --evidence /tmp/memory-evidence-b.jsonl \
-  --evidence /tmp/memory-evidence-c.jsonl \
-  --kv-page-bytes <exact bytes per page> \
-  --output /tmp/memory-profile.json
-```
-
-`--kv-page-bytes` 是模型适配提供的 exact page layout。当前默认值只为历史 Qwen fixture 兼容，
-正式接入新模型必须显式传入。
-
-exact bytes 不能使用参数量、日志四舍五入值或模型名推断。每个 bytes point 至少需要三个独立
-workload；不同 page count 不能合并为一个 point。所有 total/free 算术、KV page 算术、workload
-identity 和 weight bytes 不一致都必须失败。只有 duration model 和 footprint model 都满足 strict
-条件时，profile 才能用于正式模拟。
-
-模型特有的 page layout、allocation 分类、control output 和 tokenizer 规则放在
-`references/<model>-adapter.md`，不能写入本 skill。
-
-## 输出契约
-
-profile manifest 使用 `schema_version: 1`，至少包含：
-
-- `model`；
-- native `source.kind`、`source.npu_measured`、独立 `source.workload_id`；
-- `tasks`；
-- task identity、phase、kind、resource shape、block count、dependencies、tensor roles、features；
-- duration samples、subslot samples、block samples 和 outputs。
-
-fixture 可以省略 native workload identity，但绝不能作为硬件性能证据。详见
-`../references/manifest-contract.md`。
-
-## 前置条件
-
-- normalize/export：Python 3.10+；
-- native capture：pinned PyPTO/simpler/PTOAS 和 Ascend；
-- 使用真实 physical NPU ID，不能同时用 `ASCEND_RT_VISIBLE_DEVICES` 重映射；
-- profile launcher、native baseline 和 simulator launcher 必须保持进程隔离。
+迁移只允许保留真实 scalar duration 与非控制 provenance；不得恢复 block identity 或把旧 task/site 变成性能 key。

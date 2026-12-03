@@ -20,9 +20,6 @@ _KV_SIZING = re.compile(
     r"peak_non_kv=(?P<peak>[0-9.]+) GB, simpler_committed=(?P<committed>[0-9.]+) GB"
 )
 
-# Legacy compatibility default; new models must pass --kv-page-bytes explicitly.
-QWEN3_14B_KV_PAGE_BYTES = 2 * 40 * 8 * 128 * 128 * 2
-
 
 @dataclass(frozen=True)
 class Mark:
@@ -53,7 +50,7 @@ def _workload_id(path: Path) -> str:
     return hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:24]
 
 
-def parse_log(path: Path, *, kv_page_bytes: int = QWEN3_14B_KV_PAGE_BYTES) -> list[dict[str, Any]]:
+def parse_log(path: Path, *, kv_page_bytes: int) -> list[dict[str, Any]]:
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     weight_start: Mark | None = None
     weight_end: Mark | None = None
@@ -298,7 +295,7 @@ def build_manifest(
     *,
     exact_weight_bytes: int | None = None,
     evidence_paths: list[Path] | None = None,
-    kv_page_bytes: int = QWEN3_14B_KV_PAGE_BYTES,
+    kv_page_bytes: int,
 ) -> dict[str, Any]:
     samples = [record for path in paths for record in parse_log(path, kv_page_bytes=kv_page_bytes)]
     evidence = [parse_evidence(path) for path in (evidence_paths or [])]
@@ -384,8 +381,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--kv-page-bytes",
         type=int,
-        default=QWEN3_14B_KV_PAGE_BYTES,
-        help="exact bytes per KV page for this model; default preserves the legacy Qwen fixture",
+        required=True,
+        help="exact bytes per KV page from the model adapter/runtime",
     )
     parser.add_argument(
         "--weight-bytes",

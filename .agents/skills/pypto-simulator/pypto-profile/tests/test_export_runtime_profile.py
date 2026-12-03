@@ -64,6 +64,25 @@ class ExportRuntimeProfileTests(unittest.TestCase):
         self.assertEqual(workload_id, "owner-a:7:9:0123456789abcdef")
         self.assertEqual(metadata["run_id"], 7)
 
+    def test_inline_feature_json_is_not_treated_as_a_path(self) -> None:
+        value = {"axis": list(range(128)), "kind": "homogeneous"}
+        raw = json.dumps(value)
+        self.assertEqual(self.exporter._json_object(raw, "--features-json"), value)
+
+    def test_capture_rank_requires_identity_and_path_to_agree(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = Path(temporary) / "rank1" / "d0"
+            capture.mkdir(parents=True)
+            (capture / "dispatch_identity.timing.json").write_text(
+                json.dumps({"chip_rank": 1}), encoding="utf-8"
+            )
+            self.assertEqual(self.exporter._capture_rank(capture), 1)
+            (capture / "dispatch_identity.timing.json").write_text(
+                json.dumps({"chip_rank": 0}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(self.exporter.ContractError, "rank identity mismatch"):
+                self.exporter._capture_rank(capture)
+
     def test_single_vector_slot_does_not_depend_on_physical_lane(self) -> None:
         row = {"core_type": "aiv", "core_id": 59}
         self.assertEqual(self.exporter._slot(row, ["AIV0"], {}), "AIV0")
@@ -77,6 +96,61 @@ class ExportRuntimeProfileTests(unittest.TestCase):
                 self.exporter._physical_slot_map(
                     capture, {"runtime": "tensormap_and_ringbuffer"}
                 )
+    def test_distributed_runtime_task_names_are_communication(self) -> None:
+        for name in ("tp_publish", "tp_wait", "tp_reduce", "remote_store", "notify_peer"):
+            self.assertIsNotNone(self.exporter.COMM_RE.search(name), name)
+        self.assertIsNone(self.exporter.COMM_RE.search("rms_norm"))
+
+    def test_unwraps_standalone_dispatch_features(self) -> None:
+        identity = {
+            "schema_version": 1,
+            "dispatch_ordinal": 2,
+            "program": "target",
+            "features": {"phase": "decode", "actual_rows": 4, "chip_rank": 1},
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "dispatch_identity.json"
+            path.write_text(json.dumps(identity), encoding="utf-8")
+            self.assertEqual(self.exporter._features(str(path)), identity["features"])
+
+    def test_model_adapter_can_describe_non_int32_control_output(self) -> None:
+        class Adapter:
+            @staticmethod
+            def profile_control_outputs(task, task_name):
+                if task_name != "packed":
+                    return []
+                return [{"name": "decision", "dtype": "float32", "role": "control"}]
+
+        outputs = self.exporter._control_outputs({}, "packed", Adapter())
+        self.assertEqual(outputs, [{"name": "decision", "dtype": "float32", "role": "control"}])
+
+    def test_kernel_signature_contains_only_name_and_ordered_input_shapes(self) -> None:
+        task = {
+            "metadata": {
+                "args": [
+                    {"idx": 2, "type": "OUTPUT_EXISTING", "shape": [16, 99]},
+                    {"idx": 1, "type": "INPUT", "shape": [99, 64]},
+                    {"idx": 0, "type": "INOUT", "shape": [16, 64]},
+                ]
+            }
+        }
+
+        self.assertEqual(
+            self.exporter.kernel_shape_signature("linear", task),
+            {
+                "kernel_name": "linear",
+                "ordered_input_shapes": [[16, 64], [99, 64]],
+            },
+        )
+
+    def test_model_adapter_control_output_must_be_structured(self) -> None:
+        class Adapter:
+            @staticmethod
+            def profile_control_outputs(task, task_name):
+                return "invalid"
+
+        with self.assertRaisesRegex(self.exporter.ContractError, "list of objects"):
+            self.exporter._control_outputs({}, "packed", Adapter())
 
 
 if __name__ == "__main__":

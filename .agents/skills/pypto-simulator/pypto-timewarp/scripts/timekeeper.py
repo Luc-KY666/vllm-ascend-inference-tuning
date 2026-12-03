@@ -69,7 +69,9 @@ class SharedClock:
 
 @dataclass
 class StepState:
+    start_ns: int
     frontier_ns: int
+    deadline_ns: int | None = None
     graph_count: int = 0
     sealed: bool = False
 
@@ -111,13 +113,24 @@ class TimeKeeper:
             if key in self._steps:
                 raise RuntimeError(f"duplicate timewarp step: {key}")
             now = self.clock.now_ns()
-            self._steps[key] = StepState(frontier_ns=max(now, self.device_frontier_ns))
+            start_ns = max(now, self.device_frontier_ns)
+            self._steps[key] = StepState(
+                start_ns=start_ns,
+                frontier_ns=start_ns,
+                deadline_ns=start_ns,
+            )
             self._trace("step_begin", step=key)
             return now
 
-    def graph(self, key: str | None, program: str, duration_ns: int) -> int:
-        if duration_ns < 0:
-            raise ValueError("graph duration cannot be negative")
+    def graph(
+        self,
+        key: str | None,
+        program: str,
+        duration_ns: int,
+        deadline_slack_ns: int = 0,
+    ) -> int:
+        if duration_ns < 0 or deadline_slack_ns < 0:
+            raise ValueError("graph duration and deadline slack cannot be negative")
         with self._condition:
             now = self.clock.now_ns()
             start = max(now, self.device_frontier_ns)
@@ -130,6 +143,10 @@ class TimeKeeper:
                 if state.sealed:
                     raise RuntimeError(f"graph references sealed step: {key}")
                 state.frontier_ns = max(state.frontier_ns, finish)
+                state.deadline_ns = max(
+                    int(state.deadline_ns or state.frontier_ns),
+                    finish + deadline_slack_ns,
+                )
                 state.graph_count += 1
             else:
                 _, jumped = self.clock.advance_to_ns(finish)
@@ -144,6 +161,7 @@ class TimeKeeper:
                 duration_ns=duration_ns,
                 start_ns=start,
                 finish_ns=finish,
+                deadline_slack_ns=deadline_slack_ns,
             )
             return finish
 
@@ -165,18 +183,45 @@ class TimeKeeper:
             )
             return now
 
+    def set_step_duration(self, key: str, duration_ns: int) -> int:
+        if duration_ns < 0:
+            raise ValueError("step duration cannot be negative")
+        with self._condition:
+            state = self._steps.get(key)
+            if state is None:
+                raise RuntimeError(f"duration references unknown step: {key}")
+            if state.sealed:
+                raise RuntimeError(f"duration references sealed step: {key}")
+            finish = state.start_ns + duration_ns
+            state.frontier_ns = max(state.frontier_ns, finish)
+            state.deadline_ns = max(int(state.deadline_ns or state.frontier_ns), finish)
+            self.device_frontier_ns = max(self.device_frontier_ns, finish)
+            self._trace(
+                "step_duration",
+                step=key,
+                duration_ns=duration_ns,
+                finish_ns=finish,
+            )
+            return finish
+
     def seal_step(self, key: str) -> int:
         with self._condition:
             state = self._steps.get(key)
             if state is None:
                 now = self.clock.now_ns()
-                state = StepState(frontier_ns=max(now, self.device_frontier_ns))
+                state = StepState(
+                    start_ns=max(now, self.device_frontier_ns),
+                    frontier_ns=max(now, self.device_frontier_ns),
+                    deadline_ns=max(now, self.device_frontier_ns),
+                )
                 self._steps[key] = state
             if state.sealed:
                 raise RuntimeError(f"duplicate timewarp step seal: {key}")
             state.sealed = True
             self._trace(
-                "step_seal", step=key, deadline_ns=state.frontier_ns, graphs=state.graph_count
+                "step_seal", step=key, deadline_ns=int(
+                    state.deadline_ns or state.frontier_ns
+                ), graphs=state.graph_count
             )
             self._condition.notify_all()
             return state.frontier_ns
@@ -217,8 +262,9 @@ class TimeKeeper:
                 self._condition.wait(remaining)
             state = self._steps.pop(key)
             observed_ns = self.clock.now_ns()
+            deadline_ns = int(state.deadline_ns or state.frontier_ns)
             overrun_ns = (
-                max(0, observed_ns - state.frontier_ns) if state.graph_count else 0
+                max(0, observed_ns - deadline_ns) if state.graph_count else 0
             )
             if overrun_ns:
                 self.deadline_overrun_count += 1
@@ -234,11 +280,30 @@ class TimeKeeper:
             self._trace(
                 "step_deliver",
                 step=key,
-                deadline_ns=state.frontier_ns,
+                deadline_ns=deadline_ns,
                 graphs=state.graph_count,
                 jumped_ns=jumped,
                 overrun_ns=overrun_ns,
             )
+            return now
+
+    def begin_measurement(self) -> int:
+        with self._condition:
+            if self._steps or self.output_pending:
+                raise RuntimeError(
+                    "cannot begin measurement with pending steps or outputs"
+                )
+            self.graph_events = 0
+            self.completed_steps = 0
+            self.output_generations = 0
+            self.delivered_outputs = 0
+            self.jumps = 0
+            self.jumped_ns = 0
+            self.deadline_overrun_count = 0
+            self.deadline_overrun_total_ns = 0
+            self.deadline_overrun_max_ns = 0
+            now = self.clock.now_ns()
+            self._trace("measurement_begin")
             return now
 
     def snapshot(self) -> dict[str, Any]:
@@ -249,7 +314,9 @@ class TimeKeeper:
                 "device_frontier_ns": self.device_frontier_ns,
                 "pending_steps": {
                     key: {
+                        "start_ns": state.start_ns,
                         "frontier_ns": state.frontier_ns,
+                        "deadline_ns": int(state.deadline_ns or state.frontier_ns),
                         "graph_count": state.graph_count,
                         "sealed": state.sealed,
                     }
@@ -283,6 +350,7 @@ class _Handler(socketserver.StreamRequestHandler):
 
 class TimeKeeperServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, path: str, keeper: TimeKeeper) -> None:
         self.keeper = keeper
@@ -299,12 +367,19 @@ class TimeKeeperServer(socketserver.ThreadingUnixStreamServer):
                     None if step is None else str(step),
                     str(request["program"]),
                     int(request["duration_ns"]),
+                    int(request.get("deadline_slack_ns", 0)),
                 )
             }
         if command == "startup_duration":
             return {
                 "now_ns": self.keeper.startup_duration(
                     str(request["operation"]), int(request["duration_ns"])
+                )
+            }
+        if command == "set_step_duration":
+            return {
+                "deadline_ns": self.keeper.set_step_duration(
+                    str(request["step"]), int(request["duration_ns"])
                 )
             }
         if command == "seal_step":
@@ -319,6 +394,8 @@ class TimeKeeperServer(socketserver.ThreadingUnixStreamServer):
                     str(request["step"]), float(request.get("timeout_s", 120.0))
                 )
             }
+        if command == "begin_measurement":
+            return {"now_ns": self.keeper.begin_measurement()}
         if command == "snapshot":
             return {"snapshot": self.keeper.snapshot()}
         raise ValueError(f"unknown command: {command!r}")
@@ -361,10 +438,14 @@ class TimewarpClient:
         self.set_current_step(key)
         return int(self._rpc("begin_step", step=key)["now_ns"])
 
-    def graph(self, program: str, duration_ns: int) -> int:
+    def graph(self, program: str, duration_ns: int, deadline_slack_ns: int = 0) -> int:
         return int(
             self._rpc(
-                "graph", step=self.current_step(), program=program, duration_ns=duration_ns
+                "graph",
+                step=self.current_step(),
+                program=program,
+                duration_ns=duration_ns,
+                deadline_slack_ns=deadline_slack_ns,
             )["deadline_ns"]
         )
 
@@ -373,6 +454,13 @@ class TimewarpClient:
             self._rpc(
                 "startup_duration", operation=operation, duration_ns=duration_ns
             )["now_ns"]
+        )
+
+    def set_step_duration(self, key: str, duration_ns: int) -> int:
+        return int(
+            self._rpc(
+                "set_step_duration", step=key, duration_ns=duration_ns
+            )["deadline_ns"]
         )
 
     def seal_step(self, key: str) -> int:
@@ -388,6 +476,9 @@ class TimewarpClient:
         return int(
             self._rpc("wait_step", step=key, timeout_s=self.timeout_s)["now_ns"]
         )
+
+    def begin_measurement(self) -> int:
+        return int(self._rpc("begin_measurement")["now_ns"])
 
     def snapshot(self) -> dict[str, Any]:
         return dict(self._rpc("snapshot")["snapshot"])

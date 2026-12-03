@@ -6,9 +6,31 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import sys
 from pathlib import Path
 
+COMMON = Path(__file__).resolve().parents[2] / "pypto-common"
+if str(COMMON) not in sys.path:
+    sys.path.insert(0, str(COMMON))
+
+from model_adapter import load_bridge_module
+
 _INSTALLED = False
+
+
+def _configure_merged_swimlane(skip_merged: bool) -> None:
+    if not skip_merged:
+        return
+    from pypto.runtime import runner as runtime_runner
+
+    def preserve_raw_swimlane(*_args, **_kwargs):
+        print(
+            "[pypto-profile] skipping merged swimlane visualization; "
+            "raw chip_swimlane_records.json retained",
+            flush=True,
+        )
+
+    runtime_runner._generate_swimlane = preserve_raw_swimlane
 
 
 def install() -> None:
@@ -24,12 +46,11 @@ def install() -> None:
     if level not in range(1, 5):
         raise RuntimeError("PYPTO_PROFILE_SWIMLANE_LEVEL must be in [1, 4]")
 
-    from pypto_serving.model.common.compiler.compiler import KernelCompiler
-    from pypto_serving.model.common.compiler.l3_callable import L3Callable
-    from pypto_serving.model.common.executor import utils
-    from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
-
-    from pypto.runtime import RunConfig
+    raw_skip_merged = os.environ.get("PYPTO_PROFILE_SKIP_MERGED_SWIMLANE", "0")
+    if raw_skip_merged not in {"0", "1"}:
+        raise RuntimeError("PYPTO_PROFILE_SKIP_MERGED_SWIMLANE must be 0 or 1")
+    skip_merged = raw_skip_merged == "1"
+    _configure_merged_swimlane(skip_merged)
 
     selected = {
         name.strip()
@@ -61,6 +82,8 @@ def install() -> None:
                 "capture_dispatches": capture_dispatches,
                 "bypassed_programs": sorted(bypassed),
                 "npu_measured_surface": "selected programs only",
+                "merged_swimlane_conversion": "skipped" if skip_merged else "automatic",
+                "raw_swimlane_records_retained": True,
                 "warning": "Bypassed programs are not hardware measurements and must not enter latency models.",
             },
             indent=2,
@@ -69,6 +92,27 @@ def install() -> None:
         + "\n",
         encoding="ascii",
     )
+
+    adapter = load_bridge_module()
+    if adapter is not None:
+        install_profile = getattr(adapter, "install_profile", None)
+        if not callable(install_profile):
+            raise RuntimeError("standalone model adapter has no install_profile bridge")
+        install_profile(
+            root=root,
+            level=level,
+            selected_programs=selected,
+            capture_dispatches=capture_dispatches,
+            bypassed_programs=bypassed,
+        )
+        _INSTALLED = True
+        return
+
+    from pypto_serving.model.common.compiler.compiler import KernelCompiler
+    from pypto_serving.model.common.compiler.l3_callable import L3Callable
+    from pypto_serving.model.common.executor import utils
+    from pypto_serving.model.common.runner.l3_dispatch import L3DispatchMixin
+    from pypto.runtime import RunConfig
 
     original_build_config = utils.build_pypto_run_config
     original_configure_rings = L3DispatchMixin._configure_l3_rings

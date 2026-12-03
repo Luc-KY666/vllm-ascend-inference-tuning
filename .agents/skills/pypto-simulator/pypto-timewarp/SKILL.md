@@ -1,118 +1,70 @@
 ---
 name: pypto-timewarp
-description: 从已通过 strict coverage 的 PyPTO sleep plan 派生共享虚拟时钟路线。
+summary: 在真实 PyPTO/a2a3 控制流上，用已验证 kernel-shape duration 的 causal frontier 推进虚拟时间。
 ---
 
 # PyPTO Timewarp
 
-本 skill 是 sleep 路线之上的独立无 NPU 加速层。sleep 仍是正确性 oracle；timewarp 不替代 native
-profile、sleep bracket 或 a2a3 device-delay bracket。
+Timewarp 与 sleep 共享 control/profile/memory/latency plan，不是另一套性能模型。它保留真实 serving、scheduler、orchestration、dependency、window、ACK/FIN 和 request lifecycle，仅把 modeled device work 映射到因果虚拟时间。
 
-## 运行边界
+## 输入
 
-- parent orchestration、TensorMap、TaskId、MIX/SPMD、early dispatch、同步、ACK/FIN、completion
-  和 request lifecycle 继续执行；
-- child stub 保留原 ABI、telemetry 和 control output，但不做 wall-clock sleep；
-- program duration 来自 profile task DAG、subslot、sorted block-rank occupancy 和资源竞争；
-- worker 在 `StepResult` seal 后提交 step frontier；engine 在输出可见前推进共享虚拟时钟；
-- output producer/observer gate 防止后续 jump 越过调用方尚未读取的 token timestamp；
-- host 控制面超过 modeled deadline 时 offset 不增加，strict launcher 记录并拒绝该 run。
+只接受：
 
-当前 V1 的 DAG/resource schedule 在 plan 编译阶段完成，runtime 尚未把每个 task frontier 在线写回
-simpler scheduler。大图和严格性能验收必须等待 runtime event integration 完成。
+- `backend=a2a3`；
+- `strict_ready=true` 且 `runtime_stub_ready=true` 的 sleep plan；
+- 已通过独立 holdout 的 scalar kernel-shape model；
+- 完整 task predecessor、callable aggregation、resource shape 和 control-output mapping；
+- 匹配的 runtime/memory/topology identity。
 
-## 派生 plan
-
-先生成并通过 strict coverage 的 sleep plan，再派生 timewarp plan：
+## 构建
 
 ```bash
-python .agents/skills/pypto-simulator/pypto-timewarp/scripts/build_timewarp_plan.py \
-  --sleep-plan /tmp/pypto-plan/simulation_plan.json \
-  --output /tmp/pypto-plan/timewarp_plan.json \
-  --aic-clusters 20
+python scripts/build_timewarp_plan.py \
+  --sleep-plan /path/to/sleep-plan/simulation_plan.json \
+  --output /path/to/timewarp_plan.json
 ```
 
-builder 读取 task predecessor、block count、active subslot、block-rank duration 和 AIC/AIV/MIX
-资源，按 deterministic list scheduling 生成每个 program 的 frontier。它拒绝 capture role 歧义、
-独立 DAG 不一致、缺 predecessor、cycle、未建模 callable、非法 duration 和 block vector 维度
-冲突。Timewarp plan 只能交给 timewarp launcher，不能交给 sleep 或 native-delay launcher。
+builder 从 task dependency、callable 内 kernel duration、AIC/AIV/MIX resource和跨 rank control edge 计算 deterministic causal frontier。每个 logical block使用同一 `(kernel_name, ordered_input_shapes)` scalar duration；rank只影响 placement和 control output。
 
-## 运行
+缺 predecessor、cycle、callable model、resource mapping、collective edge 或 feature family时 fail closed。
+
+## Runtime
 
 ```bash
-python .agents/skills/pypto-simulator/pypto-timewarp/scripts/run_timewarp_simulator.py \
-  --plan /tmp/pypto-plan/timewarp_plan.json \
-  --memory-profile /tmp/memory-profile.json \
-  --telemetry /tmp/timewarp/telemetry.jsonl \
-  --trace /tmp/timewarp/clock.jsonl \
-  --snapshot /tmp/timewarp/snapshot.json -- \
-  python <streaming benchmark> --manifest <model workload manifest> -- \
-  pypto-serving <a2a3sim serving command>
+python scripts/run_timewarp_simulator.py \
+  --plan /path/to/timewarp_plan.json \
+  --memory-profile /path/to/memory_profile.json \
+  --telemetry /path/to/run/telemetry.jsonl \
+  --trace /path/to/run/trace.jsonl \
+  --snapshot /path/to/run/snapshot.json \
+  -- <serving command>
 ```
 
-launcher 为本次 run 创建私有 Unix socket、mmap clock 和 TimeKeeper，并通过临时 `sitecustomize.py`
-注入 hook。它不会访问 NPU，也不会修改全局 `time.monotonic`、`time.perf_counter` 或 timeout。
-只有显式 `PYPTO_TIMEWARP_CLOCK` 存在时，benchmark 才读取虚拟时钟。
+TimeKeeper 使用共享 monotonic virtual offset：
 
-`--runtime-lib-dir` 必须直接或通过 `lib/` 包含
-`a2a3/sim/tensormap_and_ringbuffer/libhost_runtime.so`；非法路径立即失败。
+1. scheduler step 开始时登记 request/control state；
+2. 每个真实 distributed program完成后提交对应 modeled graph frontier；
+3. graph causally完成后推进 step/output timestamp；
+4. terminal completion 前检查 pending graph/step/output 为零。
 
-## TimeKeeper 协议
+## 禁止的 timing source
 
-共享时钟为：
+- native child/task/graph/request wall time；
+- graph deadline 或 scheduler step wall；
+- TTFT/TPOT/E2EL residual；
+- 按 workload、rank、caller、site 调整 duration；
+- duration scale/bias、人工补时；
+- zero-duration stub 冒充 modeled work。
 
-```text
-virtual_now = CLOCK_MONOTONIC + non_decreasing_global_offset
-```
+native timing只能用于最终 validation。
 
-TimeKeeper 是唯一 writer，mmap reader 使用 seqlock。推进 absolute deadline 时只执行：
+## 通信
 
-```text
-offset = max(offset, deadline - CLOCK_MONOTONIC)
-```
-
-deadline 已经过期时不增加 offset，并记录：
-
-- `deadline_overrun_count`；
-- `deadline_overrun_total_ns`；
-- `deadline_overrun_max_ns`。
-
-`--allow-deadline-overrun` 只用于保存诊断结果，不能用于 acceptance。
-
-step key 为 `{dp_rank}:{step_id}`。worker lifecycle 调用 `begin_step`，L3 dispatch 追加 graph
-frontier，encoded `StepResult` 入队时 `seal_step`，engine 通过 `wait_step` 等待 seal 和 output gate
-清空。多个并发 request 的非 terminal output 分别建立 producer/observer gate；terminal output 不
-建立该 gate。
-
-初始化和 weight/KV materialization 复用 sleep 的 strict allocation/capacity/lifetime contract。
-backend 已消耗的时间从 modeled startup duration 中扣除，剩余时间推进虚拟时钟；backend 超过目标
-duration 时 fail closed。
+可独立测量的 communication data kernel进入 scalar model；wait/notify/ready/release/credit/barrier 保留真实控制语义。opaque collective 若无法拆分 data work 和 dynamic wait，timewarp plan拒绝生成。
 
 ## 验收
 
-执行：
+必须与 sleep 使用相同请求数据集，并在 adjacent `native-A -> sleep -> timewarp -> native-B` bracket中验证 TTFT/TPOT/E2EL。每个 case和 mean/p50/p95/p99 绝对误差均 `<=5%`；精度未通过前不评价加速比。
 
-```text
-sleep-A -> timewarp -> sleep-B
-```
-
-每个 case 和全局都必须比较 TTFT、TPOT、E2EL 的 mean/p50/p95，并检查：
-
-- token count、finish reason、completion order；
-- `offset_ns`、`jumped_ns`、graph event、completed step；
-- output gate 是否归零；
-- modeled deadline overrun；
-- strict stub telemetry、unmodeled execution 和 timeout；
-- timewarp wall runtime 是否低于 sleep。
-
-只有全部统计量在 5% 内且输出顺序一致，timewarp 才能通过 sleep acceptance。Native 5% 验收仍
-单独执行。当前只支持单卡、单 replica、无 TP、无多卡通信。
-
-## 当前限制
-
-- runtime callback 当前不携带 task、epoch、subslot、physical lane identity；
-- simpler scheduler 尚未维护在线 dependency frontier 和 physical lane occupancy；
-- 仍需修复大 outlined graph 的 custom runtime child abort 和 buffer lifecycle；
-- 多 replica、TP/PP、跨节点、HCCL 和原生 `ExecutionMode.LATENCY_SIM` 尚未实现。
-
-协议详见 `references/protocol.md`；通用模型输入见 `../references/model-adapter-contract.md`。
+snapshot/trace 至少证明：无 deadline overrun、无 pending step/output、无 unknown graph、所有 modeled callable执行且没有 unmodeled execution。结果文件存放在 repository 外。

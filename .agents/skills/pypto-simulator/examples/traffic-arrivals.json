@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "seed": 20261126,
+  "warmup_rounds": 1,
+  "measure_rounds": 3,
+  "cases": [
+    {
+      "id": "serial-short",
+      "requests": 4,
+      "concurrency": 1,
+      "input_tokens": 8,
+      "output_tokens": 8,
+      "arrival": {"mode": "serial"}
+    },
+    {
+      "id": "fixed-qps",
+      "requests": 16,
+      "concurrency": 4,
+      "input_tokens": 32,
+      "output_tokens": 16,
+      "arrival": {"mode": "fixed_qps", "qps": 8}
+    },
+    {
+      "id": "poisson",
+      "requests": 16,
+      "concurrency": 8,
+      "input_tokens": 128,
+      "output_tokens": 32,
+      "arrival": {"mode": "poisson", "qps": 12}
+    },
+    {
+      "id": "burst-on-off",
+      "requests": 16,
+      "concurrency": 8,
+      "input_tokens": 8,
+      "output_tokens": 32,
+      "arrival": {"mode": "on_off", "qps": 20, "on_ms": 200, "off_ms": 800}
+    },
+    {
+      "id": "trace-replay",
+      "requests": 8,
+      "concurrency": 4,
+      "input_tokens": 512,
+      "output_tokens": 8,
+      "arrival": {
+        "mode": "trace",
+        "offsets_ms": [0, 4, 11, 80, 81, 200, 450, 900]
+      }
+    }
+  ]
+}
