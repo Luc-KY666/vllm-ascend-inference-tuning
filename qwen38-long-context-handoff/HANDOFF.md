@@ -279,6 +279,27 @@ The replay JSON is useful for enumerating the ten expected feature states. It is
 
    A different identity requires full recapture and must not reuse old duration or memory evidence.
 
+### 6.1.1 Sleep communication capability gate
+
+The runtime identity above is necessary but not sufficient for sleep/timewarp. Qwen3.8 TP2 uses the pinned PyPTO a2a3 communication-window implementation. During communication-window setup it may allocate a physical VMM window and call:
+
+```text
+aclrtMemExportToShareableHandleV2
+aclrtMemImportFromShareableHandleV2
+```
+
+These handles are exchanged between the rank child processes on the **same host**. This is not a supported cross-host serving path. The sleep virtual-memory interposer only virtualizes the profiled weight/KV allocation lifecycle through `rtMalloc`; it does not virtualize Fabric V2 physical-window allocation, shareable-handle export/import, or HCCL communication-window setup.
+
+Before attempting sleep or causal timewarp on a new machine, run a clean native TP2 startup on the selected physical pair and inspect the runtime log. The machine is eligible only if communication-window setup succeeds, or the pinned runtime explicitly logs the expected fallback:
+
+```text
+Fabric V2 unsupported; using VMM IPC windows
+```
+
+A device-side failure at `aclrtMemExportToShareableHandleV2`/`rtMemExportToShareableHandleV2`, an unsupported return code that is not classified as `ACL_ERROR_RT_FEATURE_NOT_SUPPORT`, or a failure during Fabric/IPC window import is a hard capability failure. Do not bypass it by removing the export call, disabling the memory audit, reusing another machine's memory profile, or marking the sleep run accepted. First align the CANN/driver/firmware/runtime combination or use a PyPTO runtime that provides a validated VMM-IPC fallback. If neither path is supported, this machine cannot run formal sleep/timewarp for this workload.
+
+The handoff does not include an accepted long-context memory profile or runnable strict sleep plan. Native discovery and the communication capability gate must pass before those artifacts can be generated.
+
 ### 6.2 Required minimal workspace files
 
 All small inputs are tracked under this bundle:

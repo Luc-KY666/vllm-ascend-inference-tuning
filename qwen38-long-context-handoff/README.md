@@ -2,7 +2,9 @@
 
 This directory is the tracked handoff payload for continuing the Qwen3.8-27B TP2 long-context experiment on another machine.
 
-Read [HANDOFF.md](HANDOFF.md) before running anything. The bundle contains:
+Read [HANDOFF.md](HANDOFF.md) before running anything. This bundle is not a cross-host distributed serving package. Qwen3.8 TP2 and its communication windows require both rank child processes and both physical NPUs on one host. On a second server, repeat native discovery and the communication capability gate before building any sleep/timewarp evidence. In particular, the sleep virtual-memory hook covers profiled weight/KV allocation, but does not make CANN Fabric V2 shareable-handle export/import portable across driver, firmware, or process environments. A failure at `aclrtMemExportToShareableHandleV2` or `rtMemExportToShareableHandleV2` must be treated as a runtime capability failure, not as a missing request or model artifact.
+
+The bundle contains:
 
 ```text
 skill/pypto-simulator-qwen38/       Qwen3.8 specialization
