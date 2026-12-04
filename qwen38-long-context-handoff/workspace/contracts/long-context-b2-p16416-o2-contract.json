@@ -1,0 +1,56 @@
+{
+  "cases": [
+    {
+      "arrival": {
+        "mode": "wave"
+      },
+      "concurrency": 2,
+      "id": "long-context-b2-p16416-o2",
+      "request_shapes": [
+        {
+          "input_tokens": 16416,
+          "output_tokens": 2,
+          "request_index": 1
+        },
+        {
+          "input_tokens": 16416,
+          "output_tokens": 2,
+          "request_index": 2
+        }
+      ],
+      "rounds": [
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21363272,
+          "phase": "measure",
+          "round": 1
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21463275,
+          "phase": "measure",
+          "round": 2
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21563278,
+          "phase": "measure",
+          "round": 3
+        }
+      ]
+    }
+  ],
+  "evidence_requirement": {
+    "exact_contract_only": true,
+    "minimum_independent_native_runs": 3,
+    "minimum_workloads_per_scheduler_feature": 3
+  },
+  "kind": "pypto_workload_contract",
+  "manifest_sha256": "14e6b237c4d9d94a990c01e24774ac11b2186f74b3f257604241e8939d78c3ae",
+  "measure_rounds": 3,
+  "schema_version": 1,
+  "seed": 20261202,
+  "simulation_eligible": false,
+  "warmup_rounds": 0,
+  "workload_contract_sha256": "f012a9710a0b21634b110e5c5d65cf9ab75c0783aea6ebdb2b823d451aebc9ad"
+}

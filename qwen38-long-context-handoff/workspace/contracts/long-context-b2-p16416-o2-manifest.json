@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "seed": 20261202,
+  "warmup_rounds": 0,
+  "measure_rounds": 3,
+  "cases": [
+    {
+      "id": "long-context-b2-p16416-o2",
+      "requests": 2,
+      "concurrency": 2,
+      "request_shapes": [
+        {
+          "input_tokens": 16416,
+          "output_tokens": 2,
+          "repeat": 2
+        }
+      ],
+      "arrival": {
+        "mode": "wave"
+      }
+    }
+  ]
+}

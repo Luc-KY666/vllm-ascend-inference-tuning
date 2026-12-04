@@ -216,7 +216,7 @@ The historical workspace copy of `run_native_long_context.sh` did not pass `--wo
 --workload-contract "$contract" \
 ```
 
-Do not replace the bundled runner with the historical copy. Before collection, run `bash -n workspace/run_native_long_context.sh` and confirm the argument still points to `workspace/contracts/uneven-traffic-contract-v2.json`. Without it, `record_native_traffic_run.py` may produce a record, but `build_traffic_evidence.py` rejects the source workload because it is not cryptographically bound to the contract.
+Do not replace the bundled runner with the historical copy. The long request has its own contract, `workspace/contracts/long-context-b2-p16416-o2-contract.json`; it must never be bound to `uneven-traffic-contract-v2.json`, which describes only the separate B2/B4/B8 uneven suite. The three materialized long request files carry the long contract and manifest identities for discovery, native-A, and native-B. Without exact binding, `record_native_traffic_run.py` may produce a record, but `build_traffic_evidence.py` rejects the source workload.
 
 ### 5.3 Do not reuse prior orchestration snippets
 
@@ -288,8 +288,12 @@ qwen38-long-context-handoff/
   skill/pypto-simulator-qwen38/
   workspace/contracts/topology-target-tp2.json
   workspace/contracts/uneven-traffic-contract-v2.json
+  workspace/contracts/long-context-b2-p16416-o2-manifest.json
+  workspace/contracts/long-context-b2-p16416-o2-contract.json
   workspace/discovery/long-context-b2-p16416-o2-exact-q2048-replay.json
-  workspace/traffic/long-context-b2-p16416-o2/requests.json
+  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r1.json
+  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r2.json
+  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r3.json
   workspace/run_native_long_context.sh
   workspace/run_profile_cell.sh
   memory-profile/qwen38-memory-profile-v2.json
@@ -305,21 +309,26 @@ Current payload SHA256 values:
 ```text
 2ac3a67dab74ee7bad3d6ba0e9cd4262181a50da330a08381b50677cdc4a33dc  workspace/contracts/uneven-traffic-contract-v2.json
 a62d7ee54084373c9aa8952485a25813d03c295ef51131f994884b6aae53db3c  workspace/contracts/topology-target-tp2.json
+14e6b237c4d9d94a990c01e24774ac11b2186f74b3f257604241e8939d78c3ae  workspace/contracts/long-context-b2-p16416-o2-manifest.json
+eb300a058f8a0a72d9697c62b9513e7236c795165d6a30eba1a78818bbee3e33  workspace/contracts/long-context-b2-p16416-o2-contract.json
 2eca550140ccdf67dc4ff951cf45553fccbcd0ad9a1e731dc70df5abe074987c  workspace/discovery/long-context-b2-p16416-o2-exact-q2048-replay.json
-7e4666ad2b1afa0cd39f5ae8bc018215dcd8bda172c8437205a012897e786a85  workspace/traffic/long-context-b2-p16416-o2/requests.json
-3d0299a9883ee8664ebe1c1b693255f1a8c9bc9bae4aaff4c9d8daca41dd7b73  workspace/run_native_long_context.sh
+c9599678bcdbe111001186e190a46c23d2bd14e6bde8321664456e7068b3e3ee  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r1.json
+0718e9ff99fb35ffd2a405fe385c6fb4ce1c8c5e2a98618cbc087a5d1123dac5  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r2.json
+f4fd2f96e70a143bcdd84014e03412039b9c3a36a1a15a133f7b07d8114d7575  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r3.json
+3640cd56340ecabdf5e5a11da24978fa3391712fa909a97ffd8a9e53ecc0ef29  workspace/run_native_long_context.sh
 15b5ce31ab009db8ae10402f7ab06295c28dfd03e13f0f0bd7d70cb214c6356b  workspace/run_profile_cell.sh
 92495231043f3aa19105a2ef20a52ed392400e49f307f08896c5a98524519308  memory-profile/qwen38-memory-profile-v2.json
 ccbcc1a004f3ba0b22303bff7f709c1ae6d3c6a5663b41a22b3a87be156bc9a5  patches/qwen38-serving-simulator.patch
 ```
 
-The contract JSON's internal `workload_contract_sha256` is:
+The two contract identities are intentionally distinct:
 
 ```text
-abf48fea96087c1736719441105990a78a16f94f42f1d0d69f205311d3019980
+long-context workload_contract_sha256: f012a9710a0b21634b110e5c5d65cf9ab75c0783aea6ebdb2b823d451aebc9ad
+uneven B2/B4/B8 workload_contract_sha256: abf48fea96087c1736719441105990a78a16f94f42f1d0d69f205311d3019980
 ```
 
-This differs from the SHA256 of the contract file itself and is expected.
+Each internal canonical identity differs from its contract file SHA256 and must match the corresponding materialized request file.
 
 ### 6.3 Optional historical evidence
 
@@ -482,6 +491,7 @@ The bundled native runner already includes the required `--workload-contract` ar
 ```bash
 WS="${PYPTO_LONG_CONTEXT_WORKSPACE:?PYPTO_LONG_CONTEXT_WORKSPACE must be set}"
 RUN_ID="native-discovery-pair${PAIR_TAG}-$(date -u +%Y%m%dT%H%M%SZ)"
+PYPTO_LONG_CONTEXT_REQUEST_FILE="$WS/traffic/long-context-b2-p16416-o2/requests-measure-r1.json" \
 PYPTO_PHYSICAL_PAIR="$PAIR" \
 PYPTO_TRAFFIC_PREFLIGHT_TIMEOUT_SECONDS=0 \
   "$WS/run_native_long_context.sh" "$RUN_ID"
@@ -685,7 +695,15 @@ Run synchronously on the same pair:
 native-A -> strict sleep -> causal timewarp -> native-B
 ```
 
-Use the same request file, admission target/repeat, concurrency, scheduler config, topology, checkpoint, and runtime identity in every mode. The sleep and timewarp launchers require a child serving/workload command after `--`; do not invoke the launcher alone.
+Use identical request payloads, admission target/repeat, concurrency, scheduler config, topology, checkpoint, and runtime identity in every mode. Preserve contract-round provenance as follows:
+
+```text
+discovery: measure round 1
+native-A, sleep, timewarp: measure round 2
+native-B: measure round 3
+```
+
+The three materialized files have identical B2/P16416/O2 payloads and differ only in contract round metadata. Set `PYPTO_LONG_CONTEXT_REQUEST_FILE` explicitly for each mode. The sleep and timewarp launchers require a child serving/workload command after `--`; do not invoke the launcher alone.
 
 Each mode must produce a `workload.json` with the same exact-completion checks. Sleep also needs strict audit and memory audit. Timewarp needs trace, snapshot, no-wait attestation, zero coverage misses, and zero deadline overruns.
 
@@ -695,7 +713,7 @@ After discovery, native-A, and native-B are available, record each native run an
 python "$REPO/.agents/skills/pypto-simulator/pypto-profile/scripts/record_native_traffic_run.py" ...
 
 python "$REPO/.agents/skills/pypto-simulator/pypto-profile/scripts/build_traffic_evidence.py" \
-  --contract "$WS/contracts/uneven-traffic-contract-v2.json" \
+  --contract "$WS/contracts/long-context-b2-p16416-o2-contract.json" \
   --native-run <discovery/native-run.json> \
   --native-run <native-A/native-run.json> \
   --native-run <native-B/native-run.json> \

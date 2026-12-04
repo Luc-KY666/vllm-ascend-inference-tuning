@@ -17,8 +17,8 @@ repo="${PYPTO_SIMULATOR_REPO:-$(cd "$script_dir/../.." && pwd)}"
 qwen="${QWEN38_REPO_ROOT:?QWEN38_REPO_ROOT must be set}"
 workspace="${PYPTO_LONG_CONTEXT_WORKSPACE:-$script_dir}"
 model_root="${QWEN38_MODEL_ROOT:?QWEN38_MODEL_ROOT must be set}"
-requests="$workspace/traffic/long-context-b2-p16416-o2/requests.json"
-contract="$workspace/contracts/uneven-traffic-contract-v2.json"
+requests="${PYPTO_LONG_CONTEXT_REQUEST_FILE:-$workspace/traffic/long-context-b2-p16416-o2/requests-measure-r1.json}"
+contract="${PYPTO_LONG_CONTEXT_CONTRACT:-$workspace/contracts/long-context-b2-p16416-o2-contract.json}"
 output="$workspace/long-context/native/$run_id"
 [[ -f "$qwen/activate-env.sh" ]] || { echo "missing activation script: $qwen/activate-env.sh" >&2; exit 2; }
 [[ -f "$requests" ]] || { echo "missing request file: $requests" >&2; exit 2; }
