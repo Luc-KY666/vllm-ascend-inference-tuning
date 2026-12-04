@@ -65,11 +65,12 @@ Formal native, profile, and sleep evidence requires a continuous 60-second empty
 Repository:
 
 ```text
-/data/disk1/liangkaiyi/vllm-ascend-inference-tuning
-branch: main
-commit: 3f2ea77a13db0593a5ce3f6fb41baca1294a2385
 remote: origin/main
+generic simulator base commit: 3f2ea77a13db0593a5ce3f6fb41baca1294a2385
+handoff bundle: qwen38-long-context-handoff/ on origin/main
 ```
+
+Clone `origin/main`, not the generic base commit by itself: checking out only `3f2ea77` omits this handoff bundle.
 
 The generic `.agents/skills/pypto-simulator` is committed and pushed at that commit. This handoff bundle now tracks the Qwen3.8 specialization, minimal workspace inputs, memory-profile template, serving patch, and environment bootstrap under:
 
