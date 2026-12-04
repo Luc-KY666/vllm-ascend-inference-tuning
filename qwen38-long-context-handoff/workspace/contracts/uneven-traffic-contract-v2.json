@@ -1,0 +1,258 @@
+{
+  "cases": [
+    {
+      "arrival": {
+        "mode": "wave"
+      },
+      "concurrency": 2,
+      "id": "paired-uneven-length-sweep",
+      "request_shapes": [
+        {
+          "input_tokens": 3,
+          "output_tokens": 2,
+          "request_index": 1
+        },
+        {
+          "input_tokens": 5,
+          "output_tokens": 4,
+          "request_index": 2
+        },
+        {
+          "input_tokens": 8,
+          "output_tokens": 3,
+          "request_index": 3
+        },
+        {
+          "input_tokens": 13,
+          "output_tokens": 6,
+          "request_index": 4
+        },
+        {
+          "input_tokens": 21,
+          "output_tokens": 5,
+          "request_index": 5
+        },
+        {
+          "input_tokens": 32,
+          "output_tokens": 8,
+          "request_index": 6
+        }
+      ],
+      "rounds": [
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 20363815,
+          "phase": "warmup",
+          "round": 1
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21363818,
+          "phase": "measure",
+          "round": 1
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21463821,
+          "phase": "measure",
+          "round": 2
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21563824,
+          "phase": "measure",
+          "round": 3
+        }
+      ]
+    },
+    {
+      "arrival": {
+        "mode": "wave"
+      },
+      "concurrency": 4,
+      "id": "ragged-batch-wave",
+      "request_shapes": [
+        {
+          "input_tokens": 3,
+          "output_tokens": 2,
+          "request_index": 1
+        },
+        {
+          "input_tokens": 5,
+          "output_tokens": 5,
+          "request_index": 2
+        },
+        {
+          "input_tokens": 8,
+          "output_tokens": 3,
+          "request_index": 3
+        },
+        {
+          "input_tokens": 13,
+          "output_tokens": 8,
+          "request_index": 4
+        }
+      ],
+      "rounds": [
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 20362861,
+          "phase": "warmup",
+          "round": 1
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21362864,
+          "phase": "measure",
+          "round": 1
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21462867,
+          "phase": "measure",
+          "round": 2
+        },
+        {
+          "arrival_offsets_ms": null,
+          "arrival_seed": 21562870,
+          "phase": "measure",
+          "round": 3
+        }
+      ]
+    },
+    {
+      "arrival": {
+        "mode": "trace",
+        "offsets_ms": [
+          0,
+          0,
+          0,
+          0,
+          4,
+          8,
+          12,
+          20
+        ]
+      },
+      "concurrency": 8,
+      "id": "ragged-exit-churn-trace",
+      "request_shapes": [
+        {
+          "input_tokens": 3,
+          "output_tokens": 2,
+          "request_index": 1
+        },
+        {
+          "input_tokens": 3,
+          "output_tokens": 2,
+          "request_index": 2
+        },
+        {
+          "input_tokens": 8,
+          "output_tokens": 7,
+          "request_index": 3
+        },
+        {
+          "input_tokens": 8,
+          "output_tokens": 7,
+          "request_index": 4
+        },
+        {
+          "input_tokens": 16,
+          "output_tokens": 3,
+          "request_index": 5
+        },
+        {
+          "input_tokens": 16,
+          "output_tokens": 3,
+          "request_index": 6
+        },
+        {
+          "input_tokens": 32,
+          "output_tokens": 9,
+          "request_index": 7
+        },
+        {
+          "input_tokens": 32,
+          "output_tokens": 9,
+          "request_index": 8
+        }
+      ],
+      "rounds": [
+        {
+          "arrival_offsets_ms": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4.0,
+            8.0,
+            12.0,
+            20.0
+          ],
+          "arrival_seed": 20363470,
+          "phase": "warmup",
+          "round": 1
+        },
+        {
+          "arrival_offsets_ms": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4.0,
+            8.0,
+            12.0,
+            20.0
+          ],
+          "arrival_seed": 21363473,
+          "phase": "measure",
+          "round": 1
+        },
+        {
+          "arrival_offsets_ms": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4.0,
+            8.0,
+            12.0,
+            20.0
+          ],
+          "arrival_seed": 21463476,
+          "phase": "measure",
+          "round": 2
+        },
+        {
+          "arrival_offsets_ms": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4.0,
+            8.0,
+            12.0,
+            20.0
+          ],
+          "arrival_seed": 21563479,
+          "phase": "measure",
+          "round": 3
+        }
+      ]
+    }
+  ],
+  "evidence_requirement": {
+    "exact_contract_only": true,
+    "minimum_independent_native_runs": 3,
+    "minimum_workloads_per_scheduler_feature": 3
+  },
+  "kind": "pypto_workload_contract",
+  "manifest_sha256": "44edeae114d7ecdc6de4a50f46bc5fc5b9f1b266be6e1db9f738251679330d51",
+  "measure_rounds": 3,
+  "schema_version": 1,
+  "seed": 20261201,
+  "simulation_eligible": false,
+  "warmup_rounds": 1,
+  "workload_contract_sha256": "abf48fea96087c1736719441105990a78a16f94f42f1d0d69f205311d3019980"
+}

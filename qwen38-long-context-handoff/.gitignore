@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+workspace/long-context/
+workspace/logs/
+workspace/manifests/
+workspace/models/
+workspace/preflight-attempts/
+workspace/profiles/
+workspace/runtime-cache/

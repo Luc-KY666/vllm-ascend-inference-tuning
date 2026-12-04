@@ -1,0 +1,31 @@
+diff --git a/pypto-serving-qwen3.8-27B/serving/api.py b/pypto-serving-qwen3.8-27B/serving/api.py
+index 02742f6..92f039c 100644
+--- a/pypto-serving-qwen3.8-27B/serving/api.py
++++ b/pypto-serving-qwen3.8-27B/serving/api.py
+@@ -211,7 +211,11 @@ async def respond(job, request: Request, chat: bool):
+                 timing = value["metrics"]
+                 break
+             elif kind == "error":
+-                raise HTTPException(500, str(value))
++                detail = str(value)
++                scheduler_error = engine.scheduler.error
++                if detail == "Batch scheduler stopped" and scheduler_error is not None:
++                    detail += f"; scheduler_error={scheduler_error!r}"
++                raise HTTPException(500, detail)
+             else:
+                 raise HTTPException(499, "Client disconnected")
+         text = job.text.split(stop_match, 1)[0] if stop_match else job.text
+diff --git a/pypto-serving-qwen3.8-27B/serving/runtime.py b/pypto-serving-qwen3.8-27B/serving/runtime.py
+index 4575bbe..a1fcf80 100644
+--- a/pypto-serving-qwen3.8-27B/serving/runtime.py
++++ b/pypto-serving-qwen3.8-27B/serving/runtime.py
+@@ -446,7 +446,8 @@ class TensorParallelRunner:
+         self._require_healthy_worker()
+         if not self.free_slots:
+             raise RuntimeError('No free device request slot')
+-        slot = self.free_slots.pop()
++        slot = min(self.free_slots)
++        self.free_slots.remove(slot)
+         entry = self.cache.find_prefix(request.prompt_ids) if self.allow_prefix_hits else None
+         pages = self.cache.attach_prefix(entry) if entry else self.cache.new_request()
+         record = {'slot': slot, 'pages': pages, 'draft_probs': None, 'draft_hidden': None, 'mtp_seed': entry.hidden if entry and self.settings.speculative_tokens else None}

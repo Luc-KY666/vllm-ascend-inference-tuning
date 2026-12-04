@@ -1,0 +1,260 @@
+{
+  "allocation_domains": {
+    "block_size": 128,
+    "logical_extent_bytes_across_ranks": {
+      "conv_state": 125829120,
+      "kv_key_pool": 10267656192,
+      "kv_value_pool": 10267656192,
+      "prefix_conv_mirrors": 503316480,
+      "prefix_recurrent_mirrors": 19327352832,
+      "recurrent_state": 4831838208,
+      "resident_state_and_kv_total": 45323649024,
+      "weight_banks": 57392848896
+    },
+    "logical_extent_bytes_per_rank": {
+      "conv_state": 62914560,
+      "kv_key_pool": 5133828096,
+      "kv_value_pool": 5133828096,
+      "prefix_conv_mirrors": 251658240,
+      "prefix_recurrent_mirrors": 9663676416,
+      "recurrent_state": 2415919104,
+      "resident_state_and_kv_total": 22661824512,
+      "weight_banks": 28696424448
+    },
+    "physical_backing_policy": "logical_weight_and_resident_domains_reserve_exact_va_without_hbm_commit",
+    "pool_blocks": 2304,
+    "runtime_policy_bytes_per_rank": {
+      "communication_live": 335544352,
+      "dynamic_scratch": 53194816,
+      "future_bytes_after_prepare": 1808801728,
+      "host_argument_staging": 10776384,
+      "native_future_margin": 1073741824,
+      "reset_staging_reserve": 335544352,
+      "ring_heaps": [
+        268435456,
+        536870912,
+        268435456,
+        268435456
+      ]
+    }
+  },
+  "footprint_model": {
+    "driver_visible_non_kv_bytes": 2113290240,
+    "estimator": "exact_native_workload_and_code_abi",
+    "max_reserved_bytes": 410564740,
+    "min_reserved_bytes": 410564740,
+    "minimum_independent_workloads": 1,
+    "native_free_bytes": 11980574720,
+    "native_simpler_committed_bytes": 53060974460,
+    "native_total_bytes": 65452113920,
+    "non_strict_reason": null,
+    "operation": "runtime_reserved_memory",
+    "reserved_bytes": 410564740,
+    "strict_ready": true,
+    "workload_count": 1,
+    "workload_ids": [
+      "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+    ]
+  },
+  "memory_evidence": [
+    {
+      "driver_visible_non_kv_bytes": 2113290240,
+      "free_bytes": 11980574720,
+      "logical_ranks": [
+        0,
+        1
+      ],
+      "memory_admission": [
+        {
+          "arena_already_prepared": true,
+          "free_after_prepare_bytes": 63348330496,
+          "headroom_bytes": 9871425600,
+          "prefix_device_capacity": 4,
+          "prefix_device_reserved_bytes": 309854208,
+          "rank": 0,
+          "required_future_bytes": 53476904896,
+          "total_bytes": 65452113920,
+          "weight_state_bytes": 51358248960
+        },
+        {
+          "arena_already_prepared": true,
+          "free_after_prepare_bytes": 63353475072,
+          "headroom_bytes": 9876570176,
+          "prefix_device_capacity": 4,
+          "prefix_device_reserved_bytes": 309854208,
+          "rank": 1,
+          "required_future_bytes": 53476904896,
+          "total_bytes": 65452113920,
+          "weight_state_bytes": 51358248960
+        }
+      ],
+      "physical_devices": [
+        6,
+        7
+      ],
+      "rank_coverage": [
+        0,
+        1
+      ],
+      "rank_metrics": [
+        {
+          "committed_bytes": 53060974460,
+          "hbm_total_bytes": 65452113920,
+          "hbm_used_bytes": 53471539200,
+          "rank": 0
+        },
+        {
+          "committed_bytes": 53060974460,
+          "hbm_total_bytes": 65452113920,
+          "hbm_used_bytes": 53465919488,
+          "rank": 1
+        }
+      ],
+      "runtime_reserved_bytes": 410564740,
+      "simpler_committed_bytes": 53060974460,
+      "source_workload": "/data/disk1/liangkaiyi/Qwen3.8-27B/artifacts/native-b2-prompt8-output2-threshold32-dev67-a/workload/workload.json",
+      "source_workload_sha256": "5942de50db98a5107f9a2a7315a3e9d5d14169fd26888cae8d4f9fca4dad7db0",
+      "total_bytes": 65452113920,
+      "weight_state_bytes_per_rank": 51358248960,
+      "workload_id": "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+    }
+  ],
+  "minimum_independent_workloads": 1,
+  "models": [
+    {
+      "estimator": "exact_logical_extent_zero_content",
+      "extrapolation": "reject",
+      "max_bytes": 57392848896,
+      "min_bytes": 57392848896,
+      "non_strict_reason": null,
+      "operation": "weight_materialize",
+      "points": [
+        {
+          "bytes": 57392848896,
+          "duration_policy": "skip_checkpoint_content_read_pack_and_h2d",
+          "duration_us": 0.0,
+          "sample_count": 1,
+          "workload_count": 1,
+          "workload_ids": [
+            "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+          ]
+        }
+      ],
+      "strict_ready": true,
+      "workload_count": 1,
+      "workload_ids": [
+        "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+      ]
+    },
+    {
+      "estimator": "exact_logical_extent_zero_content",
+      "extrapolation": "reject",
+      "max_bytes": 45323649024,
+      "min_bytes": 45323649024,
+      "non_strict_reason": null,
+      "operation": "kv_materialize",
+      "points": [
+        {
+          "bytes": 45323649024,
+          "duration_policy": "skip_physical_state_and_kv_backing",
+          "duration_us": 0.0,
+          "sample_count": 1,
+          "workload_count": 1,
+          "workload_ids": [
+            "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+          ]
+        }
+      ],
+      "strict_ready": true,
+      "workload_count": 1,
+      "workload_ids": [
+        "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+      ]
+    }
+  ],
+  "native_runtime_policy": {
+    "all_visited_windows_bytes": 335544352,
+    "communication_epoch_policy": "program-owned-128-target-3-draft-retirement",
+    "communication_live_bytes": 335544352,
+    "domain_policy": "retain-all",
+    "future_bytes_after_prepare": 1808801728,
+    "host_argument_staging_bytes": 10776384,
+    "max_rows": 1024,
+    "maximum_window_bytes": 335544352,
+    "native_future_margin_bytes": 1073741824,
+    "persistent_l3_domains": true,
+    "registered_model_programs": 1,
+    "reset_persistent_windows": false,
+    "reset_staging_reserve_bytes": 335544352,
+    "retention_budget_bytes": 1073741824,
+    "ring_heap_bytes": [
+      268435456,
+      536870912,
+      268435456,
+      268435456
+    ],
+    "scope_payload_bounds_bytes": {
+      "baseline_root_bound": 292369540,
+      "draft_root": 258867200,
+      "gdn_c16_declared_workspace": 38614148,
+      "generated_ring3_payload": 0,
+      "layer": 154140672,
+      "legacy_branch_with_wrap": 503054336,
+      "packed_sampler_workspace": 3178944,
+      "root_bound": 295558980,
+      "target_root_with_c16": 292369540,
+      "target_root_with_pipe": 253755392,
+      "teacher_packet_workspace": 10496
+    },
+    "scratch_bytes": 53194816,
+    "teacher_packet_bytes_per_rank": 10304,
+    "teacher_packet_host_bytes": 20608,
+    "version": "teacher-safe-gather-tail-packet-source2"
+  },
+  "producer": "pypto-simulator/qwen38-domain-memory-v3",
+  "runtime_identity": {
+    "cann_evidence_version": "8.5.1",
+    "ptoas_version": "0.65",
+    "pypto_commit": "98752784548b777b2377a9084411c3716eb341d6",
+    "python": "3.12",
+    "resident_abi": "TensorParallelRunner.state_specs",
+    "resource_policy_version": "teacher-safe-gather-tail-packet-source2",
+    "serving_commit": "34add348af63e2b6288557b3d5c1f7ae6bc145af",
+    "simpler_commit": "c1f89ea431f5306f78c0e4ab9573c829756d7f1e",
+    "torch": "2.10.0",
+    "transformers": "5.14.1",
+    "weight_abi": "TP_BANK_SPECS"
+  },
+  "samples": [
+    {
+      "bytes": 57392848896,
+      "bytes_evidence": "TP_BANK_SPECS exact shape_dtype_sum across ranks",
+      "duration_us": 0.0,
+      "operation": "weight_materialize",
+      "workload_id": "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+    },
+    {
+      "bytes": 45323649024,
+      "bytes_evidence": "state_specs exact shape_dtype_sum across ranks",
+      "duration_us": 0.0,
+      "operation": "kv_materialize",
+      "workload_id": "qwen38-b2-prompt8-output2-threshold32-dev67-a"
+    }
+  ],
+  "schema_version": 1,
+  "strict_ready": true,
+  "support_domain": {
+    "content_policy": "metadata_only_exact_virtual_address_reservation",
+    "dp": 1,
+    "ep": 1,
+    "max_model_len": 512,
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 16,
+    "model": "qwen3.8-27b",
+    "mtp_tokens": 0,
+    "prefix_cache": false,
+    "request_concurrency": 2,
+    "tp": 2,
+    "traffic": "synchronized_waves"
+  }
+}

@@ -1,0 +1,991 @@
+{
+  "configuration": {
+    "concurrency": 2,
+    "long_prefill_token_threshold": 2048,
+    "max_model_len": 20000,
+    "max_seqs": 4,
+    "token_budget": 4096
+  },
+  "kind": "qwen38_scheduler_shape_replay",
+  "native_evidence": false,
+  "request_count": 2,
+  "schema_version": 1,
+  "status": "diagnostic_only",
+  "step_count": 10,
+  "steps": [
+    {
+      "exact_runtime_features": {
+        "actual_rows": 64,
+        "allocated_rows": 64,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 32,
+        "max_request_tokens": 32,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 32,
+            "phase": "prefill",
+            "position": 0,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 32
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 32,
+            "phase": "prefill",
+            "position": 0,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 32
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 1,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 0,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 32,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 0,
+          "request_id": "replay-001",
+          "tokens": 32
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 0,
+          "request_id": "replay-002",
+          "tokens": 32
+        }
+      ],
+      "step": 1
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 2080,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 2080,
+            "phase": "prefill",
+            "position": 32,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 2080,
+            "phase": "prefill",
+            "position": 32,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 17,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 32,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 32,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 32,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 2
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 4128,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 4128,
+            "phase": "prefill",
+            "position": 2080,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 4128,
+            "phase": "prefill",
+            "position": 2080,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 33,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 2080,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 2080,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 2080,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 3
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 6176,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 6176,
+            "phase": "prefill",
+            "position": 4128,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 6176,
+            "phase": "prefill",
+            "position": 4128,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 49,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 4128,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 4128,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 4128,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 4
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 8224,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 8224,
+            "phase": "prefill",
+            "position": 6176,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 8224,
+            "phase": "prefill",
+            "position": 6176,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 65,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 6176,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 6176,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 6176,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 5
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 10272,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 10272,
+            "phase": "prefill",
+            "position": 8224,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 10272,
+            "phase": "prefill",
+            "position": 8224,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 81,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 8224,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 8224,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 8224,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 6
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 12320,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 12320,
+            "phase": "prefill",
+            "position": 10272,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 12320,
+            "phase": "prefill",
+            "position": 10272,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 97,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 10272,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 10272,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 10272,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 7
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 14368,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 14368,
+            "phase": "prefill",
+            "position": 12320,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 14368,
+            "phase": "prefill",
+            "position": 12320,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 113,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 12320,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 12320,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": false,
+          "phase": "prefill",
+          "position": 12320,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 8
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 4096,
+        "allocated_rows": 4096,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 16416,
+        "max_request_tokens": 2048,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": true,
+            "end_position": 16416,
+            "phase": "prefill",
+            "position": 14368,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 2048
+          },
+          {
+            "completes_prefill": true,
+            "end_position": 16416,
+            "phase": "prefill",
+            "position": 14368,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 2048
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": true,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 129,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 14368,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": true,
+          "phase": "prefill",
+          "position": 14368,
+          "request_id": "replay-001",
+          "tokens": 2048
+        },
+        {
+          "completes_prefill": true,
+          "phase": "prefill",
+          "position": 14368,
+          "request_id": "replay-002",
+          "tokens": 2048
+        }
+      ],
+      "step": 9
+    },
+    {
+      "exact_runtime_features": {
+        "actual_rows": 2,
+        "allocated_rows": 16,
+        "batch_shape_schema": 2,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "max_position": 16417,
+        "max_request_tokens": 1,
+        "mtp_tokens": 0,
+        "phase": "decode",
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "slot_signature": [
+          {
+            "completes_prefill": false,
+            "end_position": 16417,
+            "phase": "decode",
+            "position": 16416,
+            "sampling": "greedy",
+            "slot_index": 0,
+            "state_slot": 0,
+            "token_count": 1
+          },
+          {
+            "completes_prefill": false,
+            "end_position": 16417,
+            "phase": "decode",
+            "position": 16416,
+            "sampling": "greedy",
+            "slot_index": 1,
+            "state_slot": 1,
+            "token_count": 1
+          }
+        ],
+        "tp_world_size": 2
+      },
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 129,
+        "mtp_tokens": 0,
+        "phase": "decode",
+        "position": 16416,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 1,
+        "tp_world_size": 2
+      },
+      "slots": [
+        {
+          "completes_prefill": false,
+          "phase": "decode",
+          "position": 16416,
+          "request_id": "replay-001",
+          "tokens": 1
+        },
+        {
+          "completes_prefill": false,
+          "phase": "decode",
+          "position": 16416,
+          "request_id": "replay-002",
+          "tokens": 1
+        }
+      ],
+      "step": 10
+    }
+  ],
+  "unique_feature_count": 10,
+  "unique_features": [
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 1,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 0,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 32,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 113,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 12320,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 129,
+        "mtp_tokens": 0,
+        "phase": "decode",
+        "position": 16416,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 1,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 17,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 32,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 33,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 2080,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 49,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 4128,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 65,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 6176,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 81,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 8224,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": false,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 97,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 10272,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    },
+    {
+      "features": {
+        "completes_prefill": true,
+        "decision_rows": 16,
+        "effective_batch": 2,
+        "kv_block_count": 129,
+        "mtp_tokens": 0,
+        "phase": "prefill",
+        "position": 14368,
+        "prefill_chunk_limit": 2048,
+        "prefix_cache": false,
+        "program": "target",
+        "request_bucket": 4,
+        "sampling": "greedy",
+        "shape_kind": "homogeneous",
+        "state_slot_layout": "dense_zero_based",
+        "tokens_per_slot": 2048,
+        "tp_world_size": 2
+      },
+      "invocation_count": 1
+    }
+  ],
+  "warning": "CPU replay predicts scheduler slots only; it is not kernel duration, clean-lease, control capture, or acceptance evidence."
+}
