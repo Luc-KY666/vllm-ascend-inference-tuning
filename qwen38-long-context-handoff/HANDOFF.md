@@ -337,7 +337,7 @@ c9599678bcdbe111001186e190a46c23d2bd14e6bde8321664456e7068b3e3ee  workspace/traf
 0718e9ff99fb35ffd2a405fe385c6fb4ce1c8c5e2a98618cbc087a5d1123dac5  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r2.json
 f4fd2f96e70a143bcdd84014e03412039b9c3a36a1a15a133f7b07d8114d7575  workspace/traffic/long-context-b2-p16416-o2/requests-measure-r3.json
 3640cd56340ecabdf5e5a11da24978fa3391712fa909a97ffd8a9e53ecc0ef29  workspace/run_native_long_context.sh
-15b5ce31ab009db8ae10402f7ab06295c28dfd03e13f0f0bd7d70cb214c6356b  workspace/run_profile_cell.sh
+e449c9348e1ec31b45e24bbbdafac769cdfac5756c35346c5d5020e052f451b4  workspace/run_profile_cell.sh
 92495231043f3aa19105a2ef20a52ed392400e49f307f08896c5a98524519308  memory-profile/qwen38-memory-profile-v2.json
 ccbcc1a004f3ba0b22303bff7f709c1ae6d3c6a5663b41a22b3a87be156bc9a5  patches/qwen38-serving-simulator.patch
 ```
@@ -536,9 +536,9 @@ max_allocated_rows = 4096
 
 Treat this run as discovery and exact memory evidence, not native-A.
 
-### 9.3 Reprofile Q2048 on the selected pair
+### 9.3 Reprofile every Q2048 position context on the selected pair
 
-Use level 4, exact-only, and skip merged visualization. Three independent train workloads:
+`qwen_paged_attention_aic/aiv` keeps one operator identity but has exact value-dependent latency points. The admitted trajectory therefore needs all eight Q2048 positions, not one P32 scalar reused at P14368. Use level 4, exact-only, and skip merged visualization:
 
 ```bash
 export PYPTO_PHYSICAL_PAIR="$PAIR"
@@ -547,19 +547,19 @@ export PYPTO_PROFILE_CHUNK_THRESHOLD=2048
 export PYPTO_PROFILE_PREFLIGHT_TIMEOUT_SECONDS=0
 export PYPTO_PROFILE_SKIP_MERGED_SWIMLANE=1
 
-CELL="pair${PAIR_TAG}-q2048-train"
-for r in 1 2 3; do
-  "$WS/run_profile_cell.sh" "$CELL" 2 2048 32 4 2 "$r" prefill
-  # Audit collection_run.json immediately and stop on a started failure.
+for prefix in 32 2080 4128 6176 8224 10272 12320 14368; do
+  CELL="pair${PAIR_TAG}-q2048-p${prefix}-train"
+  for r in 1 2 3; do
+    "$WS/run_profile_cell.sh" "$CELL" 2 2048 "$prefix" 4 auto "$r" prefill
+    # Audit collection_run.json and profile_capture_audit.json immediately.
+  done
+  "$WS/run_profile_cell.sh" \
+    "pair${PAIR_TAG}-q2048-p${prefix}-holdout" \
+    2 2048 "$prefix" 4 auto 1 prefill
 done
 ```
 
-Independent Q2048 holdout, excluded from fit:
-
-```bash
-CELL="pair${PAIR_TAG}-q2048-holdout-p14368"
-"$WS/run_profile_cell.sh" "$CELL" 2 2048 14368 4 2 1 prefill
-```
+`run_profile_cell.sh` computes the target ordinal from prefix and chunk policy and rejects a mismatched explicit ordinal before NPU initialization. The post-run audit requires the unique captured target row to match ordinal, position, token count, phase, end position, and slot signature. P14368 is ordinal 9 under `32 + 7x2048` preconditioning. Historical artifacts labeled P14368 but capturing ordinal 2 are invalid.
 
 ### 9.4 Capture Q32 and decode exact shapes
 
@@ -568,7 +568,7 @@ Q32 intermediate prefill, target dispatch ordinal 1:
 ```bash
 CELL="pair${PAIR_TAG}-q32-train"
 for r in 1 2 3; do
-  "$WS/run_profile_cell.sh" "$CELL" 2 32 0 4 1 "$r" prefill
+  "$WS/run_profile_cell.sh" "$CELL" 2 32 0 4 auto "$r" prefill
 done
 ```
 
@@ -577,15 +577,15 @@ Decode at P16416, target dispatch ordinal 10:
 ```bash
 CELL="pair${PAIR_TAG}-decode-p16416-train"
 for r in 1 2 3; do
-  "$WS/run_profile_cell.sh" "$CELL" 2 1 16416 4 10 "$r" decode
+  "$WS/run_profile_cell.sh" "$CELL" 2 1 16416 4 auto "$r" decode
 done
 ```
 
 For a truly independent full-trajectory holdout, capture one additional Q32 and one additional decode workload under separate holdout cell names and exclude both from fitting:
 
 ```bash
-"$WS/run_profile_cell.sh" "pair${PAIR_TAG}-q32-holdout" 2 32 0 4 1 1 prefill
-"$WS/run_profile_cell.sh" "pair${PAIR_TAG}-decode-p16416-holdout" 2 1 16416 4 10 1 decode
+"$WS/run_profile_cell.sh" "pair${PAIR_TAG}-q32-holdout" 2 32 0 4 auto 1 prefill
+"$WS/run_profile_cell.sh" "pair${PAIR_TAG}-decode-p16416-holdout" 2 1 16416 4 auto 1 decode
 ```
 
 The generic contract requires at least three independent clean train workloads per fitted shape group. Repetitions within one dispatch are samples, not independent workloads.
@@ -612,13 +612,11 @@ Export train and holdout manifests separately. Preserve raw level-4 records, dep
 
 ### 9.6 Fit and validate the scalar model
 
-Fit only the selected pair's Q2048/Q32/decode train kernel profiles:
+Fit only the selected pair's Q2048 position-context/Q32/decode train kernel profiles. Every exact context point needs three independent workloads; holdouts remain excluded:
 
 ```bash
 python "$REPO/.agents/skills/pypto-simulator/pypto-latency-model/scripts/fit_kernel_latency_models.py" \
-  --manifest <q2048-train-r1/kernel_profile.json> \
-  --manifest <q2048-train-r2/kernel_profile.json> \
-  --manifest <q2048-train-r3/kernel_profile.json> \
+  --manifest <three train manifests for every admitted Q2048 position> \
   --manifest <q32-train-r1/kernel_profile.json> \
   --manifest <q32-train-r2/kernel_profile.json> \
   --manifest <q32-train-r3/kernel_profile.json> \
@@ -636,7 +634,7 @@ Do not pass `--enable-collinear-shape-interpolation`. Validate all independent h
 ```bash
 python "$REPO/.agents/skills/pypto-simulator/pypto-latency-model/scripts/validate_kernel_profile_model.py" \
   --model <pair-model/kernel_model_manifest.json> \
-  --profile <q2048-holdout/kernel_profile.json> \
+  --profile <one holdout manifest for every admitted Q2048 position> \
   --profile <q32-holdout/kernel_profile.json> \
   --profile <decode-holdout/kernel_profile.json> \
   --output <pair-model/holdout-validation.json>
@@ -656,7 +654,7 @@ step 10: B2/Q1 decode at P16416
 
 Audit:
 
-- exact kernel-name + ordered-input-shape lookup for every modeled child;
+- exact kernel-name + ordered-input-shape operator lookup and exact adapter latency-context lookup for every modeled child;
 - no interpolation or extrapolation;
 - compiled child closure;
 - TP collective classification and both-rank lifecycle;

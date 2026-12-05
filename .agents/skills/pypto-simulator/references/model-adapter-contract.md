@@ -17,7 +17,7 @@ adapter必须提供：
 - shared runner或standalone compile/dispatch/step/output hooks；
 - 模型 profile matrix和traffic case生成规则。
 
-adapter不得改变 task interception boundary、scalar latency identity、schema、strict coverage、holdout隔离、sleep/timewarp语义或 5% acceptance门禁。
+adapter不得改变 task interception boundary、operator identity、schema、strict coverage、holdout隔离、sleep/timewarp语义或 5% acceptance门禁。adapter只可通过通用 `kernel_latency_context(kernel_name, runtime_features)` extension声明真实 value-dependent kernel；返回值必须是从 exact runtime values无损投影的最小 JSON object。
 
 ## 加载
 
@@ -69,7 +69,7 @@ leader-only只适用于设计上的 owner program，不能掩盖缺失的 model 
 
 ## Feature 与性能分离
 
-control feature可包含 program、phase、batch、Q/P、KV page、routing和rank placement，用于选择 control family。performance lookup只能使用 `(kernel_name, ordered_input_shapes)`。rank-specific control output允许，rank-specific scalar duration禁止。
+control feature可包含 program、phase、batch、Q/P、KV page、routing和rank placement，用于选择 control family。performance operator identity固定为 `(kernel_name, ordered_input_shapes)`。普通 kernel只按该 identity选择 duration；adapter注册的 value-dependent kernel还必须 exact命中 `kernel_latency_context`。rank-specific control output允许，rank-specific duration context禁止。
 
 ## Collective
 

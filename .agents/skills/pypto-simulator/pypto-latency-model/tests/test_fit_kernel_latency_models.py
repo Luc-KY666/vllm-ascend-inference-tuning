@@ -15,7 +15,13 @@ def canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def sample(shape: list[int], duration: float, workload: str, block_num: int = 2) -> dict:
+def sample(
+    shape: list[int],
+    duration: float,
+    workload: str,
+    block_num: int = 2,
+    latency_context: dict | None = None,
+) -> dict:
     signature = {
         "kernel_name": "rms_norm",
         "ordered_input_shapes": [shape, [5120]],
@@ -24,6 +30,7 @@ def sample(shape: list[int], duration: float, workload: str, block_num: int = 2)
     return {
         "kernel_shape_key": key,
         "signature": signature,
+        **({"latency_context": latency_context} if latency_context is not None else {}),
         "duration_samples_us": [duration],
         "observed_func_ids": [7],
         "observed_subslots": ["AIV0"],
@@ -85,6 +92,68 @@ class FitKernelLatencyModelsTests(unittest.TestCase):
         self.assertEqual(durations[(32, 5120)], 30.0)
         self.assertAlmostEqual(rms_durations[(16, 5120)], (8**2 + 10**2 + 12**2) ** 0.5 / 3**0.5)
         self.assertAlmostEqual(rms_durations[(32, 5120)], (28**2 + 30**2 + 32**2) ** 0.5 / 3**0.5)
+
+    def test_value_dependent_kernel_keeps_one_shape_group_with_exact_context_points(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifests = []
+            contexts = (
+                {"phase": "prefill", "slot_token_positions": [[2048, 32], [2048, 32]]},
+                {
+                    "phase": "prefill",
+                    "slot_token_positions": [[2048, 14368], [2048, 14368]],
+                },
+            )
+            for index in range(3):
+                path = root / f"profile-{index}.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "kind": "pypto_kernel_profile",
+                            "performance_contract": "duration_by_kernel_name_and_ordered_input_shapes",
+                            "source": {"workload_id": f"workload-{index}"},
+                            "kernel_samples": [
+                                sample(
+                                    [4096, 3072],
+                                    1_100.0 + index,
+                                    f"workload-{index}",
+                                    latency_context=contexts[0],
+                                ),
+                                sample(
+                                    [4096, 3072],
+                                    13_000.0 + index,
+                                    f"workload-{index}",
+                                    latency_context=contexts[1],
+                                ),
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                manifests.append(path)
+            output = root / "model"
+            command = ["python3", str(FIT)]
+            for path in manifests:
+                command.extend(("--manifest", str(path)))
+            command.extend(("--output", str(output)))
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            model = json.loads((output / "kernel_model_manifest.json").read_text())
+
+        self.assertEqual(model["kernel_shape_count"], 1)
+        self.assertEqual(model["conditioned_point_count"], 2)
+        group = model["groups"][0]
+        self.assertNotIn("median_duration_us", group)
+        points = group["duration_conditioning"]["points"]
+        durations = {
+            point["latency_context"]["slot_token_positions"][0][1]: point[
+                "median_duration_us"
+            ]
+            for point in points
+        }
+        self.assertEqual(durations, {32: 1101.0, 14368: 13001.0})
+        self.assertEqual({canonical(point["latency_context"]) for point in points}, {canonical(value) for value in contexts})
 
     def test_block_configuration_is_audited_but_not_a_duration_input(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

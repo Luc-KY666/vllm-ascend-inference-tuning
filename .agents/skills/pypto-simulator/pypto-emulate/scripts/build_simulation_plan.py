@@ -324,6 +324,7 @@ def _kernel_task_prediction(
     estimator: str,
     kernel_estimator_overrides: dict[str, str] | None = None,
     model_manifest: dict[str, Any] | None = None,
+    adapter: Any | None = None,
 ) -> tuple[dict[str, Any] | None, str, list[str]]:
     names_by_subslot = task.get("kernel_names_by_subslot", {})
     if not isinstance(names_by_subslot, dict):
@@ -344,6 +345,23 @@ def _kernel_task_prediction(
         key = kernel_shape_key(kernel_name, task)
         keys.append(key)
         signature = kernel_shape_signature(kernel_name, task)
+        latency_context = None
+        context_builder = (
+            getattr(adapter, "kernel_latency_context", None)
+            if adapter is not None
+            else None
+        )
+        if callable(context_builder):
+            try:
+                latency_context = context_builder(
+                    kernel_name, task.get("features", {})
+                )
+            except (KeyError, TypeError, ValueError, RuntimeError):
+                return None, "kernel_latency_context_projection_failed", keys
+            if latency_context is not None and (
+                not isinstance(latency_context, dict) or not latency_context
+            ):
+                return None, "invalid_kernel_latency_context", keys
         try:
             if model_manifest is None and key in groups:
                 exact_group = groups[key]
@@ -363,6 +381,7 @@ def _kernel_task_prediction(
                     model_manifest or {"groups": list(groups.values())},
                     signature,
                     selected_estimator,
+                    latency_context,
                 )
         except KernelShapeResolutionError as error:
             if model_manifest is None and str(error) == "missing exact kernel shape":
@@ -374,16 +393,20 @@ def _kernel_task_prediction(
         methods.add(str(resolved.get("method", "")))
     if not subslots:
         return None, "no_active_kernel", keys
+    if methods == {"exact_kernel_shape"}:
+        prediction_kind = "exact_kernel_shape"
+    elif methods.issubset(
+        {"exact_kernel_shape", "exact_kernel_shape_and_latency_context"}
+    ):
+        prediction_kind = "exact_kernel_shape_and_latency_context"
+    else:
+        prediction_kind = "bounded_collinear_kernel_shape_interpolation"
     return {
         "duration_us": max(subslots.values()),
         "subslots": subslots,
         "low_confidence": low_confidence,
         "source_points": sorted(set(source_points)),
-    }, (
-        "exact_kernel_shape"
-        if methods == {"exact_kernel_shape"}
-        else "bounded_collinear_kernel_shape_interpolation"
-    ), keys
+    }, prediction_kind, keys
 
 
 def _numeric(value: Any) -> bool:
@@ -900,6 +923,7 @@ def main() -> int:
                     ),
                     kernel_estimator_overrides,
                     model,
+                    adapter,
                 )
                 if prediction is None:
                     action = "missing_model"

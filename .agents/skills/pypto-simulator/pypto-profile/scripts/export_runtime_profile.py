@@ -99,6 +99,28 @@ def _features(raw: str) -> dict[str, Any]:
     return value
 
 
+def _kernel_latency_context(
+    adapter: Any | None, kernel_name: str, features: dict[str, Any]
+) -> dict[str, Any] | None:
+    if adapter is None:
+        return None
+    context_builder = getattr(adapter, "kernel_latency_context", None)
+    if not callable(context_builder):
+        return None
+    context = context_builder(kernel_name, features)
+    if context is None:
+        return None
+    if not isinstance(context, dict) or not context:
+        raise ContractError("kernel_latency_context must return a non-empty object or None")
+    try:
+        normalized = json.loads(json.dumps(context, sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError) as error:
+        raise ContractError("kernel latency context must be finite JSON data") from error
+    if not isinstance(normalized, dict) or normalized != context:
+        raise ContractError("kernel latency context is not canonically JSON-serializable")
+    return normalized
+
+
 def _load_converter():
     try:
         from simpler_setup.tools import swimlane_converter
@@ -467,11 +489,17 @@ def main() -> int:
                     )
                 key = kernel_shape_key(kernel_name, task)
                 signature = kernel_shape_signature(kernel_name, task)
+                latency_context = _kernel_latency_context(adapter, kernel_name, features)
                 group = kernel_groups.setdefault(
                     key,
                     {
                         "kernel_shape_key": key,
                         "signature": signature,
+                        **(
+                            {"latency_context": latency_context}
+                            if latency_context is not None
+                            else {}
+                        ),
                         "duration_samples_us": [],
                         "observed_func_ids": set(),
                         "observed_subslots": set(),
@@ -482,6 +510,10 @@ def main() -> int:
                 )
                 if group["signature"] != signature:
                     raise ContractError(f"kernel shape key collision for {key}")
+                if group.get("latency_context") != latency_context:
+                    raise ContractError(
+                        f"kernel latency context collision within one capture for {key}"
+                    )
                 group["duration_samples_us"].extend(
                     float(value)
                     for value in task.get("subslot_duration_samples_us", {}).get(slot, [])

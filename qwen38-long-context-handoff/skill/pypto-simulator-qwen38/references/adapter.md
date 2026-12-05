@@ -70,9 +70,9 @@ virtual allocation保留 exact logical extent、VA、rank和free顺序。native 
 
 ## Matrix Builder
 
-shape suite生成器输入 topology、scheduler limits、chunk/page policy和 enabled lifecycle。输出 train/holdout split、control families、kernel boundary cells、memory points和traffic cases。Q/P/B只用于生成实际 kernel shapes，不进入 scalar duration identity。
+shape suite生成器输入 topology、scheduler limits、chunk/page policy和 enabled lifecycle。输出 train/holdout split、control families、kernel boundary cells、memory points和traffic cases。Q/P/B不改变 operator identity；对于 `qwen_paged_attention_aic/aiv`，adapter从 ordered slot signature投影 exact `(token_count, position)` latency context，使同一算子按实际历史KV工作量选择实测 duration。
 
-ragged/mixed case至少包含不同 query length、不同 output length、exit churn和长短请求共存。长上下文按 chunk/page/position分层，不能从短 cell外推。
+ragged/mixed case至少包含不同 query length、不同 output length、exit churn和长短请求共存。长上下文按 chunk/page/position分层，每个 admitted position context都需要独立 train和holdout，不能从短 cell外推。
 
 ## Strict Checks
 

@@ -31,4 +31,4 @@ export PYPTO_LONG_CONTEXT_WORKSPACE="$REPO/qwen38-long-context-handoff/workspace
 source "$QWEN/activate-env.sh"
 ```
 
-The bundled runners accept these environment overrides and no longer depend on the old machine's absolute repository paths. Generated evidence should normally use an external workspace on a disk with sufficient free space; copy `workspace/` there and set `PYPTO_LONG_CONTEXT_WORKSPACE` to the copy.
+The bundled runners accept these environment overrides and no longer depend on the old machine's absolute repository paths. `run_profile_cell.sh` accepts `auto` for the capture ordinal, derives it from prefix/chunk policy, and fail-closes after capture unless ordinal, position, token count, phase, end position, and slot signature all match. Generated evidence should normally use an external workspace on a disk with sufficient free space; copy `workspace/` there and set `PYPTO_LONG_CONTEXT_WORKSPACE` to the copy.

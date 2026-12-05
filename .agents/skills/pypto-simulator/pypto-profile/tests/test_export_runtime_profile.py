@@ -124,6 +124,26 @@ class ExportRuntimeProfileTests(unittest.TestCase):
         outputs = self.exporter._control_outputs({}, "packed", Adapter())
         self.assertEqual(outputs, [{"name": "decision", "dtype": "float32", "role": "control"}])
 
+    def test_adapter_can_condition_selected_kernel_without_renaming_it(self) -> None:
+        class Adapter:
+            @staticmethod
+            def kernel_latency_context(kernel_name, features):
+                if kernel_name != "paged_attention":
+                    return None
+                return {"position": features["position"]}
+
+        self.assertEqual(
+            self.exporter._kernel_latency_context(
+                Adapter(), "paged_attention", {"position": 14_368}
+            ),
+            {"position": 14_368},
+        )
+        self.assertIsNone(
+            self.exporter._kernel_latency_context(
+                Adapter(), "linear", {"position": 14_368}
+            )
+        )
+
     def test_kernel_signature_contains_only_name_and_ordered_input_shapes(self) -> None:
         task = {
             "metadata": {

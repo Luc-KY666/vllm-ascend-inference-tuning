@@ -28,13 +28,13 @@ shared `pypto-serving` 使用 `run_serving_profile.py`；standalone runner 通�
 - `coverage.json`：compiled、executed、modeled/preserved/missing 对照；
 - `collection_run.json`：环境、lease、rank、ordinal、source hash 和完整性。
 
-性能 observation identity 固定为：
+性能 operator identity 固定为：
 
 ```text
 (kernel_name, ordered_input_shapes)
 ```
 
-`ordered_input_shapes` 只取按参数 index 排序的 INPUT/INOUT shape。caller、program、rank、task/site、请求 Q/P/B、block index、output shape 和调用位置只作 provenance。
+`ordered_input_shapes` 只取按参数 index排序的 INPUT/INOUT shape。普通 kernel每个 identity只有一个 scalar distribution。若 adapter的 `kernel_latency_context()` 为特定 value-dependent kernel返回 logical-work context，exporter在同一个 operator identity下记录 exact context point；context不允许使用 caller、program、rank、task/site或调用位置，也不得从请求标签猜测。
 
 ## 通信
 
@@ -70,7 +70,7 @@ contract 固定 seed、arrival、shape、completion 和 topology。ragged input/
 - kernel input 参数顺序未知；
 - control primitive wall time 混入 performance sample；
 - workload_id 重复冒充独立采集；
-- feature/control ABI 依赖猜测；
+- feature/control ABI或 value-dependent latency context依赖猜测；
 - compiled child 无 modeled/preserved/unreachable 分类；
 - topology 或 environment identity 漂移；
 - artifact 空间不足。

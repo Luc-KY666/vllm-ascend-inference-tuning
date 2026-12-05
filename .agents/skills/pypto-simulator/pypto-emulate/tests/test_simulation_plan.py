@@ -305,6 +305,68 @@ class SimulationPlanTests(unittest.TestCase):
         self.assertIsNone(prediction)
         self.assertEqual(kind, "missing_kernel_shape")
 
+    def test_kernel_shape_prediction_selects_exact_value_dependent_context(self) -> None:
+        spec = importlib.util.spec_from_file_location("simulation_plan_conditioned", PLAN)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        task = {
+            "task_id": "attention",
+            "program": "model_fwd",
+            "features": {"position": 14_368},
+            "kernel_ids": [-1, 7, -1],
+            "kernel_names_by_subslot": {"AIV0": "paged_attention"},
+            "metadata": {
+                "args": [
+                    {"idx": 0, "type": "INPUT", "shape": [4]},
+                    {"idx": 1, "type": "INPUT", "shape": [32, 157]},
+                ]
+            },
+        }
+        signature = module.kernel_shape_signature("paged_attention", task)
+        key = module.kernel_shape_key("paged_attention", task)
+        group = {
+            "kernel_shape_key": key,
+            "signature": signature,
+            "confidence": "measured",
+            "duration_conditioning": {
+                "method": "exact_adapter_latency_context_v1",
+                "selection": "exact_only",
+                "points": [
+                    {
+                        "latency_context": {"position": 32},
+                        "confidence": "measured",
+                        "median_duration_us": 1_100.0,
+                    },
+                    {
+                        "latency_context": {"position": 14_368},
+                        "confidence": "measured",
+                        "median_duration_us": 13_000.0,
+                    },
+                ],
+            },
+        }
+
+        class Adapter:
+            @staticmethod
+            def kernel_latency_context(kernel_name, features):
+                return {"position": features["position"]} if kernel_name == "paged_attention" else None
+
+        model = {"groups": [group]}
+        prediction, kind, _ = module._kernel_task_prediction(
+            task, {key: group}, "median", model_manifest=model, adapter=Adapter()
+        )
+        self.assertEqual(kind, "exact_kernel_shape_and_latency_context")
+        self.assertEqual(prediction["duration_us"], 13_000.0)
+
+        task["features"]["position"] = 8_224
+        prediction, kind, _ = module._kernel_task_prediction(
+            task, {key: group}, "median", model_manifest=model, adapter=Adapter()
+        )
+        self.assertIsNone(prediction)
+        self.assertIn("missing exact kernel latency context", kind)
+
     def test_kernel_estimator_overrides_require_exact_unique_names(self) -> None:
         spec = importlib.util.spec_from_file_location("simulation_plan_kernel_override", PLAN)
         self.assertIsNotNone(spec)

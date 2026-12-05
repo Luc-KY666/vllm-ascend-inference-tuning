@@ -485,6 +485,34 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "dense-zero-based"):
             self.adapter._project_timewarp_bqp_features(permuted)
 
+    def test_paged_attention_latency_context_preserves_operator_identity(self) -> None:
+        exact = {
+            "phase": "prefill",
+            "slot_signature": [
+                {
+                    "slot_index": index,
+                    "token_count": 2_048,
+                    "position": 14_368,
+                }
+                for index in range(2)
+            ],
+        }
+        expected = {
+            "phase": "prefill",
+            "slot_token_positions": [[2_048, 14_368], [2_048, 14_368]],
+        }
+        self.assertEqual(
+            self.adapter.kernel_latency_context("qwen_paged_attention_aiv", exact),
+            expected,
+        )
+        self.assertEqual(
+            self.adapter.kernel_latency_context("qwen_paged_attention_aic", exact),
+            expected,
+        )
+        self.assertIsNone(
+            self.adapter.kernel_latency_context("qwen_batched_linear_m64", exact)
+        )
+
     def test_admission_gate_releases_only_after_exact_staged_target(self) -> None:
         class FakeScheduler:
             def __init__(self) -> None:

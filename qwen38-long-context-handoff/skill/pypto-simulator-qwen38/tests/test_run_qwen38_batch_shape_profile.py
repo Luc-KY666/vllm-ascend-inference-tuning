@@ -49,6 +49,8 @@ class Qwen38BatchShapeProfileTests(unittest.TestCase):
         self.assertEqual(self.runner.target_dispatch_ordinal(32), 2)
         self.assertEqual(self.runner.target_dispatch_ordinal(33), 3)
         self.assertEqual(self.runner.target_dispatch_ordinal(128), 5)
+        self.assertEqual(self.runner.target_dispatch_ordinal(14_368, 2_048), 9)
+        self.assertEqual(self.runner.target_dispatch_ordinal(16_416, 2_048), 10)
 
 
 if __name__ == "__main__":

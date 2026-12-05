@@ -9,13 +9,15 @@ summary: 将独立 hardware observations 拟合为严格 scalar kernel-shape loo
 
 ## Identity
 
-唯一 lookup key：
+operator lookup key固定为：
 
 ```text
-(kernel_name, ordered_input_shapes) -> scalar duration distribution
+(kernel_name, ordered_input_shapes)
 ```
 
-`ordered_input_shapes` 仅包含按 argument index 排序的 INPUT/INOUT shape。以下字段不得进入 group、selection 或 prediction：output shape、block num/index、rank、caller、program、task/site、Q/P/B 和调用位置。
+普通 kernel的该 key直接映射 scalar duration distribution。对于经 adapter显式注册、且内核循环边界确实依赖输入值的 kernel，同一 operator group可包含多个 exact `latency_context` duration point。context只选择同一算子的实测 point，不改变 operator identity。
+
+`ordered_input_shapes` 仅包含按 argument index 排序的 INPUT/INOUT shape。output shape、block num/index、rank、caller、program、task/site和调用位置不得进入 identity或context。Q/P/B请求标签也不得直接进入；adapter必须从 exact runtime tensor/control values投影最小 logical-work context，并证明投影无损。
 
 ## Fit
 
@@ -30,11 +32,12 @@ python scripts/fit_kernel_latency_models.py \
 
 1. schema 和单位校验；
 2. 排除 synchronization/control dynamic wait；
-3. 按 shape-only signature 分组；
-4. 按 workload_id 统计独立 workload；
-5. 保存 raw distribution、mean/median/rms/p90/p95/min/max；
-6. 依据最小 sample/workload 数标记 confidence；
-7. 写 coverage、provenance、environment identity 和 manifest digest。
+3. 按 shape-only operator signature分组；
+4. adapter注册的 value-dependent kernel再按 exact latency context分 point；
+5. 按 workload_id 统计每个 point的独立 workload；
+6. 保存 raw distribution、mean/median/rms/p90/p95/min/max；
+7. 依据最小 sample/workload 数标记 confidence；
+8. 写 coverage、provenance、environment identity 和 manifest digest。
 
 exact kernel-name estimator override 允许：
 
@@ -59,7 +62,7 @@ python scripts/validate_kernel_profile_model.py \
 
 ## 插值
 
-默认 exact-only。`--enable-collinear-shape-interpolation` 只声明以下受限能力：同一个 exact kernel name、相同 ordered-input shape schema、两个 measured anchor 之间，查询 shape 的所有变化维度必须共享同一个线性 fraction。resolver 只对 scalar duration 做线性组合，identity 仍是完整 `(kernel_name, ordered_input_shapes)`；不允许按 Q/P/B、rank、caller、program 或位置选模型。
+默认 exact-only。shape interpolation仅适用于没有 `duration_conditioning` 的普通 kernel。adapter latency context始终 exact-only，不允许 position/context插值或外推。`--enable-collinear-shape-interpolation` 只声明以下受限能力：同一个 exact kernel name、相同 ordered-input shape schema、两个 measured anchor之间，查询 shape的所有变化维度必须共享同一个线性 fraction。resolver只对 scalar duration做线性组合，operator identity仍是完整 `(kernel_name, ordered_input_shapes)`。
 
 ```bash
 python scripts/fit_kernel_latency_models.py \

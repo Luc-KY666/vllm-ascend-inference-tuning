@@ -457,6 +457,37 @@ def required_virtual_memory_operations() -> list[str]:
     return []
 
 
+def kernel_latency_context(
+    kernel_name: str, runtime_features: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Return exact value-dependent work coordinates for paged attention."""
+    if kernel_name not in {"qwen_paged_attention_aic", "qwen_paged_attention_aiv"}:
+        return None
+    signature = runtime_features.get("slot_signature")
+    if isinstance(signature, list) and signature:
+        rows = []
+        for index, row in enumerate(signature):
+            if not isinstance(row, dict) or row.get("slot_index") != index:
+                raise RuntimeError("paged-attention latency context needs ordered slots")
+            rows.append([int(row["token_count"]), int(row["position"])])
+        return {
+            "phase": str(runtime_features.get("phase", "")),
+            "slot_token_positions": rows,
+        }
+    required = {"phase", "effective_batch", "tokens_per_slot", "position"}
+    if required.issubset(runtime_features):
+        batch = int(runtime_features["effective_batch"])
+        tokens = int(runtime_features["tokens_per_slot"])
+        position = int(runtime_features["position"])
+        if batch < 1 or tokens < 1 or position < 0:
+            raise RuntimeError("paged-attention latency context is out of range")
+        return {
+            "phase": str(runtime_features["phase"]),
+            "slot_token_positions": [[tokens, position] for _ in range(batch)],
+        }
+    raise RuntimeError("paged-attention runtime features lack position coordinates")
+
+
 def validate_latency_feature_projection(
     exact_features: dict[str, Any], projected_features: dict[str, Any]
 ) -> str | None:

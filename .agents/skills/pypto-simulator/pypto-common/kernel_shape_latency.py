@@ -57,8 +57,9 @@ def resolve_kernel_shape(
     manifest: dict[str, Any],
     signature: dict[str, Any],
     estimator: str,
+    latency_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resolve one exact or explicitly enabled collinear shape interpolation."""
+    """Resolve one exact shape/context point or enabled shape interpolation."""
     if set(signature) != {"kernel_name", "ordered_input_shapes"}:
         raise KernelShapeResolutionError(
             "kernel signature must contain only kernel_name and ordered_input_shapes"
@@ -88,12 +89,34 @@ def resolve_kernel_shape(
         raise KernelShapeResolutionError("duplicate exact kernel-shape group")
     if exact:
         group = exact[0]
+        method = "exact_kernel_shape"
+        conditioning = group.get("duration_conditioning")
+        if conditioning is not None:
+            if (
+                not isinstance(conditioning, dict)
+                or conditioning.get("method") != "exact_adapter_latency_context_v1"
+                or conditioning.get("selection") != "exact_only"
+                or not isinstance(conditioning.get("points"), list)
+            ):
+                raise KernelShapeResolutionError("invalid kernel duration conditioning")
+            if not isinstance(latency_context, dict) or not latency_context:
+                raise KernelShapeResolutionError("kernel latency context is required")
+            matches = [
+                point
+                for point in conditioning["points"]
+                if isinstance(point, dict)
+                and point.get("latency_context") == latency_context
+            ]
+            if len(matches) != 1:
+                raise KernelShapeResolutionError("missing exact kernel latency context")
+            group = matches[0]
+            method = "exact_kernel_shape_and_latency_context"
         if duration_field not in group:
             raise KernelShapeResolutionError(
                 f"kernel model group does not contain {duration_field}"
             )
         return {
-            "method": "exact_kernel_shape",
+            "method": method,
             "duration_us": float(group[duration_field]),
             "confidence": group.get("confidence"),
             "source_kernel_shape_keys": [str(group.get("kernel_shape_key", ""))],

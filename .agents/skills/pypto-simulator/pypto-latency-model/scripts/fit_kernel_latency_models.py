@@ -120,8 +120,9 @@ def main() -> int:
         return 2
 
     groups: dict[str, dict[str, Any]] = {}
-    samples: dict[str, list[float]] = defaultdict(list)
-    workloads: dict[str, set[str]] = defaultdict(set)
+    samples: dict[tuple[str, str], list[float]] = defaultdict(list)
+    workloads: dict[tuple[str, str], set[str]] = defaultdict(set)
+    contexts: dict[str, dict[str, dict[str, Any] | None]] = defaultdict(dict)
     func_ids: dict[str, set[int]] = defaultdict(set)
     subslots: dict[str, set[str]] = defaultdict(set)
     source_manifests: list[str] = []
@@ -159,15 +160,29 @@ def main() -> int:
                 if key in groups and groups[key] != signature:
                     raise ContractError(f"kernel shape key collision: {key}")
                 groups[key] = signature
+                context = item.get("latency_context")
+                if context is not None and (
+                    not isinstance(context, dict) or not context
+                ):
+                    raise ContractError(
+                        f"kernel latency context must be a non-empty object: {key}"
+                    )
+                context_key = "" if context is None else canonical_json(context)
+                contexts[key][context_key] = context
                 values = [float(value) for value in item.get("duration_samples_us", [])]
                 if any(not math.isfinite(value) or value < 0 for value in values):
                     raise ContractError(f"invalid duration sample for kernel key {key}")
-                samples[key].extend(values)
+                samples[(key, context_key)].extend(values)
                 workload = str(item.get("workload_id") or source_workload).strip()
                 if values and workload:
-                    workloads[key].add(workload)
+                    workloads[(key, context_key)].add(workload)
                 func_ids[key].update(int(value) for value in item.get("observed_func_ids", []))
                 subslots[key].update(str(value) for value in item.get("observed_subslots", []))
+        for key, by_context in contexts.items():
+            if len({context_key == "" for context_key in by_context}) > 1:
+                raise ContractError(
+                    f"kernel shape mixes conditioned and unconditioned evidence: {key}"
+                )
     except (OSError, ValueError, ContractError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -197,30 +212,77 @@ def main() -> int:
         return 4
     output_groups = []
     low_confidence = 0
+    conditioned_point_count = 0
     try:
         for key in sorted(groups):
-            if not samples[key]:
+            context_points = []
+            for context_key, context in sorted(contexts[key].items()):
+                point_samples = samples[(key, context_key)]
+                if not point_samples:
+                    continue
+                point_workloads = workloads[(key, context_key)]
+                point_confidence = (
+                    "measured"
+                    if len(point_samples) >= args.min_samples
+                    and len(point_workloads) >= args.min_workloads
+                    else "low_confidence"
+                )
+                context_points.append(
+                    {
+                        **(
+                            {"latency_context": context}
+                            if context is not None
+                            else {}
+                        ),
+                        "sample_count": len(point_samples),
+                        "workload_count": len(point_workloads),
+                        "workload_ids": sorted(point_workloads),
+                        "confidence": point_confidence,
+                        **_summary(point_samples),
+                    }
+                )
+            if not context_points:
                 continue
+            conditioned = next(iter(contexts[key])) != ""
             confidence = (
                 "measured"
-                if len(samples[key]) >= args.min_samples
-                and len(workloads[key]) >= args.min_workloads
+                if all(point["confidence"] == "measured" for point in context_points)
                 else "low_confidence"
             )
             low_confidence += confidence == "low_confidence"
-            output_groups.append(
+            all_workloads = sorted(
                 {
-                    "kernel_shape_key": key,
-                    "signature": groups[key],
-                    "sample_count": len(samples[key]),
-                    "workload_count": len(workloads[key]),
-                    "workload_ids": sorted(workloads[key]),
-                    "observed_func_ids": sorted(func_ids[key]),
-                    "observed_subslots": sorted(subslots[key]),
-                    "confidence": confidence,
-                    **_summary(samples[key]),
+                    workload
+                    for point in context_points
+                    for workload in point["workload_ids"]
                 }
             )
+            group = {
+                "kernel_shape_key": key,
+                "signature": groups[key],
+                "sample_count": sum(point["sample_count"] for point in context_points),
+                "workload_count": len(all_workloads),
+                "workload_ids": all_workloads,
+                "observed_func_ids": sorted(func_ids[key]),
+                "observed_subslots": sorted(subslots[key]),
+                "confidence": confidence,
+            }
+            if conditioned:
+                conditioned_point_count += len(context_points)
+                group["duration_conditioning"] = {
+                    "method": "exact_adapter_latency_context_v1",
+                    "selection": "exact_only",
+                    "points": context_points,
+                }
+            else:
+                group.update(
+                    {
+                        name: value
+                        for name, value in context_points[0].items()
+                        if name not in {"workload_ids", "workload_count", "confidence"}
+                    }
+                )
+            output_groups.append(group)
     except (ValueError, ContractError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -237,7 +299,8 @@ def main() -> int:
     if args.enable_collinear_shape_interpolation:
         shape_counts: dict[str, int] = defaultdict(int)
         for group in output_groups:
-            shape_counts[str(group["signature"]["kernel_name"])] += 1
+            if "duration_conditioning" not in group:
+                shape_counts[str(group["signature"]["kernel_name"])] += 1
         interpolation_kernel_names = sorted(
             name for name, count in shape_counts.items() if count >= 2
         )
@@ -253,6 +316,7 @@ def main() -> int:
         "environment_audit": audit,
         "source_manifests": source_manifests,
         "kernel_shape_count": len(output_groups),
+        "conditioned_point_count": conditioned_point_count,
         "low_confidence_shape_count": low_confidence,
         "groups": output_groups,
         "shape_interpolation": {
@@ -268,6 +332,7 @@ def main() -> int:
         {
             "schema_version": 1,
             "kernel_shape_count": len(output_groups),
+            "conditioned_point_count": conditioned_point_count,
             "low_confidence_shape_count": low_confidence,
             "strict_ready": reliable,
             "thermal_risk": thermal_risk,

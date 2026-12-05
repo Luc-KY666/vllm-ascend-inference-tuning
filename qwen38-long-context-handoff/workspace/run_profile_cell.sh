@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if (($# < 7 || $# > 8)); then
-  echo "usage: $0 CELL BATCH QUERY PREFIX LEVEL CAPTURE_ORDINAL REPEAT [PHASE]" >&2
+  echo "usage: $0 CELL BATCH QUERY PREFIX LEVEL CAPTURE_ORDINAL|auto REPEAT [PHASE]" >&2
   exit 2
 fi
 cell="$1"
@@ -17,9 +17,33 @@ if [[ "$phase" != "prefill" && "$phase" != "decode" ]]; then
   echo "PHASE must be prefill or decode" >&2
   exit 2
 fi
+for value_name in batch query prefix level repeat; do
+  value="${!value_name}"
+  if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+    echo "$value_name must be a non-negative integer" >&2
+    exit 2
+  fi
+done
 pair="${PYPTO_PHYSICAL_PAIR:-0,1}"
 max_batched_tokens="${PYPTO_PROFILE_MAX_BATCHED_TOKENS:-16384}"
 chunk_threshold="${PYPTO_PROFILE_CHUNK_THRESHOLD:-8192}"
+if [[ ! "$chunk_threshold" =~ ^[1-9][0-9]*$ ]]; then
+  echo "PYPTO_PROFILE_CHUNK_THRESHOLD must be a positive integer" >&2
+  exit 2
+fi
+if ((prefix == 0)); then
+  expected_ordinal=1
+elif ((prefix <= 32)); then
+  expected_ordinal=2
+else
+  expected_ordinal=$((2 + (prefix - 32 + chunk_threshold - 1) / chunk_threshold))
+fi
+if [[ "$ordinal" == "auto" ]]; then
+  ordinal="$expected_ordinal"
+elif [[ ! "$ordinal" =~ ^[1-9][0-9]*$ ]] || ((ordinal != expected_ordinal)); then
+  echo "CAPTURE_ORDINAL mismatch: got $ordinal, expected $expected_ordinal for prefix=$prefix chunk_threshold=$chunk_threshold" >&2
+  exit 2
+fi
 IFS=',' read -r physical0 physical1 <<< "$pair"
 if [[ ! "$physical0" =~ ^[0-9]+$ || ! "$physical1" =~ ^[0-9]+$ || "$physical0" == "$physical1" ]]; then
   echo "PYPTO_PHYSICAL_PAIR must contain two distinct physical IDs" >&2
@@ -84,3 +108,11 @@ python "$repo/.agents/skills/pypto-simulator/pypto-profile/scripts/run_serving_p
       --max-num-batched-tokens "$max_batched_tokens" \
       --max-num-seqs 4 \
       --long-prefill-token-threshold "$chunk_threshold"
+
+python "$repo/qwen38-long-context-handoff/skill/pypto-simulator-qwen38/scripts/audit_profile_capture.py" \
+  --run-dir "$output" \
+  --batch "$batch" \
+  --query-tokens "$query" \
+  --prefix-tokens "$prefix" \
+  --phase "$phase" \
+  --expected-ordinal "$ordinal"

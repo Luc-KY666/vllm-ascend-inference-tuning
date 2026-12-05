@@ -26,6 +26,30 @@ class KernelShapeLatencyTests(unittest.TestCase):
                 _group("low", "attention", [[4096, 128], [32]], 40.0),
                 _group("high", "attention", [[12288, 128], [96]], 120.0),
                 _group("other", "other", [[8192, 128], [64]], 999.0),
+                {
+                    "kernel_shape_key": "conditioned",
+                    "signature": {
+                        "kernel_name": "paged_attention",
+                        "ordered_input_shapes": [[4], [32, 157]],
+                    },
+                    "confidence": "measured",
+                    "duration_conditioning": {
+                        "method": "exact_adapter_latency_context_v1",
+                        "selection": "exact_only",
+                        "points": [
+                            {
+                                "latency_context": {"position": 32},
+                                "confidence": "measured",
+                                "median_duration_us": 1_100.0,
+                            },
+                            {
+                                "latency_context": {"position": 14_368},
+                                "confidence": "measured",
+                                "median_duration_us": 13_000.0,
+                            },
+                        ],
+                    },
+                },
             ],
             "shape_interpolation": {
                 "method": "collinear_ordered_input_shapes_linear_v1",
@@ -52,6 +76,31 @@ class KernelShapeLatencyTests(unittest.TestCase):
         self.assertEqual(result["source_kernel_shape_keys"], ["low", "high"])
         self.assertEqual(result["fraction"], 0.5)
         self.assertEqual(result["duration_us"], 80.0)
+
+    def test_exact_latency_context_selects_duration_without_changing_operator_identity(self) -> None:
+        signature = {
+            "kernel_name": "paged_attention",
+            "ordered_input_shapes": [[4], [32, 157]],
+        }
+        low = resolve_kernel_shape(self.model, signature, "median", {"position": 32})
+        high = resolve_kernel_shape(
+            self.model, signature, "median", {"position": 14_368}
+        )
+        self.assertEqual(low["method"], "exact_kernel_shape_and_latency_context")
+        self.assertEqual(low["duration_us"], 1_100.0)
+        self.assertEqual(high["duration_us"], 13_000.0)
+
+    def test_conditioned_duration_rejects_missing_context(self) -> None:
+        signature = {
+            "kernel_name": "paged_attention",
+            "ordered_input_shapes": [[4], [32, 157]],
+        }
+        with self.assertRaisesRegex(KernelShapeResolutionError, "context is required"):
+            resolve_kernel_shape(self.model, signature, "median")
+        with self.assertRaisesRegex(KernelShapeResolutionError, "missing exact"):
+            resolve_kernel_shape(
+                self.model, signature, "median", {"position": 8_224}
+            )
 
     def test_non_collinear_shape_is_rejected(self) -> None:
         with self.assertRaisesRegex(KernelShapeResolutionError, "collinear bracket"):

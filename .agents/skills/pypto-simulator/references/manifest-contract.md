@@ -36,13 +36,15 @@ control manifest保留 program/rank/site 用于 DAG 和 placement；它们不是
 }
 ```
 
-ordered shapes按 argument index取 INPUT/INOUT。output shape、block num/index、rank、caller、program、task/site、Q/P/B和调用位置不得进入signature或prediction。每个 logical block复用同一 cell scalar duration。
+ordered shapes按 argument index取 INPUT/INOUT。output shape、block num/index、rank、caller、program、task/site、请求标签和调用位置不得进入signature。普通 kernel每个 operator cell复用同一 scalar distribution。
+
+value-dependent kernel可由 adapter返回可重复计算的 `latency_context`，例如有序的 per-slot token count和position。kernel profile仍使用同一个 shape-only signature，但每个 exact context point单独保存 duration samples和独立 workload count。context必须来自 runtime input/control values，不能来自 native wall、E2E residual或调用位置。
 
 communication data kernel允许进入；dynamic synchronization/control wait必须排除。旧 block observations只能匿名迁移 duration，不能恢复 block identity。
 
 ## Kernel Model
 
-`kernel_model_manifest.json` 按 shape-only signature聚合，保存 raw sample/workload count、mean/median/rms/quantile/min/max、confidence、environment identity和 provenance。默认 exact-only；未显式验证的 interpolation/extrapolation拒绝。
+`kernel_model_manifest.json` 按 shape-only operator signature聚合。普通 group保存 raw sample/workload count、mean/median/rms/quantile/min/max和confidence；value-dependent group在 `duration_conditioning.method=exact_adapter_latency_context_v1` 下保存多个 exact point。context miss、混合 conditioned/unconditioned evidence和context外推全部拒绝。默认 shape exact-only；未显式验证的 interpolation/extrapolation拒绝。
 
 `model-validation.json` 单独绑定 train/holdout/model digest，并报告 coverage、per-cell、duration-weighted和critical-path metrics。只有它通过后 `strict_ready=true`。
 

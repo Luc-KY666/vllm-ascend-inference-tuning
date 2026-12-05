@@ -39,13 +39,15 @@ description: 为任意 pypto-serving 模型设计 profile 矩阵、拟合并验�
 - MoE top-k、每 expert token count、capacity/drop/padding 和 all-to-all message shape；
 - cache hit/miss/COW、speculative branch 和其他会改变 program 的生命周期。
 
-每个 baseline kernel-shape cell 至少来自三个独立 clean native workload。导出 separated `kernel_profile.json`，只拟合：
+每个 baseline kernel-shape cell 至少来自三个独立 clean native workload。导出 separated `kernel_profile.json`。operator identity 固定为：
 
 ```text
-(kernel_name, ordered_input_shapes) -> scalar duration distribution
+(kernel_name, ordered_input_shapes)
 ```
 
-caller、program、rank、task/site、请求 Q/P/B、block index 和调用位置只能作为 provenance。详见 `references/profile-matrix-design.md`。
+普通 kernel由该 identity直接映射 scalar duration distribution。若 kernel 的真实循环边界依赖输入值，adapter可为该 operator声明 exact `latency_context`；每个 context point同样要求三个独立 workload，且只允许 exact lookup。context不改变 operator identity，未采 context必须 fail closed。
+
+caller、program、rank、task/site、请求标签、block index 和调用位置只能作为 provenance，不能冒充 latency context。详见 `references/profile-matrix-design.md`。
 
 ### 3. 验证延迟模型
 
@@ -60,7 +62,7 @@ caller、program、rank、task/site、请求 Q/P/B、block index 和调用位置
 - rank/caller/site independence；
 - estimator 稳定性、温度/环境漂移和未见 shape 的 fail-closed 行为。
 
-只有独立 holdout 通过后才能生成 strict plan。exact kernel-name estimator override 必须来自 profile distribution，最终 lookup 仍只能由 kernel name 和 ordered input shapes 决定。实现入口：`pypto-latency-model/SKILL.md`，判定规则见 `references/latency-model-validation.md`。
+只有独立 holdout 通过后才能生成 strict plan。exact kernel-name estimator override 必须来自 profile distribution。普通 kernel最终 lookup只由 kernel name和ordered input shapes决定；adapter注册的 value-dependent kernel还必须 exact命中已测 `latency_context`，不得插值或外推。实现入口：`pypto-latency-model/SKILL.md`，判定规则见 `references/latency-model-validation.md`。
 
 ### 4. 请求数据集精度验收
 
