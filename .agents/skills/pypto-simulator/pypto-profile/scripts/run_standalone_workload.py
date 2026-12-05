@@ -42,7 +42,9 @@ def _request(url: str, method: str = "GET", payload: dict[str, Any] | None = Non
 
 
 def _wait_ready(base_url: str, process: subprocess.Popen[Any], timeout: float) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
+    next_progress = started + 30.0
     last_error: BaseException | None = None
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -53,6 +55,15 @@ def _wait_ready(base_url: str, process: subprocess.Popen[Any], timeout: float) -
                 return health
         except (OSError, ValueError, urllib.error.URLError) as error:
             last_error = error
+        now = time.monotonic()
+        if now >= next_progress:
+            print(
+                f"[standalone-workload] waiting for server readiness: "
+                f"pid={process.pid} elapsed={now - started:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            next_progress = now + 30.0
         time.sleep(0.25)
     raise TimeoutError(f"standalone server did not become ready: {last_error!r}")
 

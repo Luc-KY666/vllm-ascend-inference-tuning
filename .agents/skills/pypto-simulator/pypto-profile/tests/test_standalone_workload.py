@@ -151,7 +151,7 @@ class StandaloneWorkloadTests(unittest.TestCase):
                     self.workload._unexpected_output_entries(output), [extra]
                 )
             with mock.patch.dict("os.environ", {}, clear=True):
-                self.assertEqual(
+                self.assertCountEqual(
                     self.workload._unexpected_output_entries(output), [control, extra]
                 )
 

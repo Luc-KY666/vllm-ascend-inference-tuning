@@ -29,8 +29,9 @@ command -v "$uv_bin" >/dev/null || {
   echo "  curl -LsSf https://astral.sh/uv/0.13.9/install.sh | sh" >&2
   exit 2
 }
-[[ "$($uv_bin --version)" == "uv 0.13.9" ]] || {
-  echo "expected uv 0.13.9, got: $($uv_bin --version)" >&2
+uv_version="$($uv_bin --version)"
+[[ "$uv_version" == "uv 0.13.9" || "$uv_version" == "uv 0.13.9 "* ]] || {
+  echo "expected uv 0.13.9, got: $uv_version" >&2
   exit 2
 }
 [[ -x "$python310" ]] || { echo "$python310 is required for the cp310 PTOAS wheel" >&2; exit 2; }
@@ -74,8 +75,10 @@ fi
   cloudpickle==3.1.3 cmake==4.4.2 ninja==1.13.0 nanobind==2.15.0 \
   scikit-build-core==1.0.3 setuptools==84.2.1 pytest==9.1.1
 
-# Simpler builds the a2a3 runtime and resolves the pto-isa commit pinned by its source.
+# Build only the Ascend 910B (a2a3) runtime required by this handoff. Building
+# every auto-detected architecture also compiles the unrelated a5 runtime.
 "$uv_bin" pip install --python "$venv/bin/python" --no-build-isolation \
+  --config-settings build.targets=build_package_a2a3 \
   -e "$pypto/runtime"
 # The service intentionally pins numpy 1.26.4; avoid PyPTO metadata upgrading it to numpy 2.
 "$uv_bin" pip install --python "$venv/bin/python" --no-build-isolation --no-deps \

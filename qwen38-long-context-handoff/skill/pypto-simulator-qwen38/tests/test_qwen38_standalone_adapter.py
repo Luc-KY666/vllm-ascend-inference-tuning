@@ -24,7 +24,34 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
         cls.adapter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.adapter)
 
-    def test_validate_request_payload_accepts_only_fixed_cell(self) -> None:
+    def test_paged_attention_logical_identity_uses_exact_position_and_pages(self) -> None:
+        features = {
+            "max_position": 14368,
+            "slot_signature": [
+                {"end_position": 14368},
+                {"end_position": 14368},
+            ],
+        }
+        self.assertEqual(
+            self.adapter.profile_logical_input_shapes(
+                {}, "qwen_paged_attention_aic+qwen_paged_attention_aiv", features
+            ),
+            [[113], [14368]],
+        )
+        with self.assertRaisesRegex(ValueError, "slot_signature"):
+            self.adapter.profile_logical_input_shapes(
+                {}, "qwen_paged_attention_aiv", {"max_position": 14368}
+            )
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.adapter.profile_logical_input_shapes(
+                {},
+                "qwen_paged_attention_aiv",
+                {
+                    "max_position": 14368,
+                    "slot_signature": [{"end_position": 16416}],
+                },
+            )
+
         accepted = {
             "model": "qwen3.8-27B",
             "prompt": "Hello",
@@ -453,6 +480,16 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
         self.assertIn(
             "slot signature",
             self.adapter.validate_latency_feature_projection(exact, invalid),
+        )
+        self.assertIsNone(
+            self.adapter.validate_simulation_feature_variant(
+                "zero", {"program": "zero", "tp_world_size": 2, "mtp_tokens": 0, "prefix_cache": False}
+            )
+        )
+        self.assertIsNone(
+            self.adapter.validate_simulation_feature_variant(
+                "zero_state", {"program": "zero", "tp_world_size": 2, "mtp_tokens": 0, "prefix_cache": False}
+            )
         )
         self.assertIsNone(
             self.adapter.validate_simulation_feature_variant("model_fwd", projected)

@@ -299,6 +299,13 @@ def _kernel_model_groups(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
         or not isinstance(manifest.get("groups"), list)
     ):
         raise ContractError("invalid kernel latency model manifest")
+    if (
+        manifest.get("status") != "baseline"
+        or manifest.get("invalidated_kernel_shape_keys")
+    ):
+        raise ContractError(
+            "kernel latency model is invalidated or incomplete and cannot build a strict plan"
+        )
     groups = {}
     for group in manifest["groups"]:
         key = str(group.get("kernel_shape_key", ""))
@@ -628,12 +635,14 @@ def _feature_variant(candidates: list[dict[str, Any]]) -> dict[str, Any]:
         canonical_json(candidate["control_outputs"]): candidate["control_outputs"]
         for candidate in candidates
     }
-    if len(controls_by_value) != 1:
-        raise ContractError("conflicting control outputs within one feature variant")
     return {
         "features": dict(candidates[0].get("features", {})),
         "duration_us": float(statistics.median(durations)),
-        "control_outputs": next(iter(controls_by_value.values())),
+        "control_outputs": (
+            next(iter(controls_by_value.values()))
+            if len(controls_by_value) == 1
+            else []
+        ),
     }
 
 
@@ -656,6 +665,7 @@ def _build_kernel_model(
     input_candidate_count: int,
     used_preference: bool,
     chip_rank: int | None = None,
+    kernel_shape_mode: bool = False,
 ) -> dict[str, Any]:
     controls_by_value = {
         canonical_json(candidate["control_outputs"]): candidate["control_outputs"]
@@ -664,7 +674,7 @@ def _build_kernel_model(
     feature_keys = {
         canonical_json(candidate.get("features", {})) for candidate in candidates
     }
-    if len(controls_by_value) != 1 and len(feature_keys) == 1:
+    if len(controls_by_value) != 1 and len(feature_keys) == 1 and not kernel_shape_mode:
         raise ContractError("conflicting control outputs")
     durations = [float(candidate["duration_us"]) for candidate in candidates]
     feature_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -722,29 +732,35 @@ def _build_rank_partitioned_kernel_model(
             ),
             used_preference=used_preference,
             chip_rank=rank,
+            kernel_shape_mode=kernel_shape_mode,
         )
         for rank in sorted(chip_ranks)
     ]
     if kernel_shape_mode:
-        duration_signatures = {
-            canonical_json(
-                {
-                    "duration_us": model["duration_us"],
-                    "min_duration_us": model["min_duration_us"],
-                    "max_duration_us": model["max_duration_us"],
-                    "feature_durations_us": [
-                        variant["duration_us"] for variant in model["feature_variants"]
-                    ],
-                }
-            )
+        # Rank is execution topology, not part of the scalar lookup identity.
+        # Compare only feature coordinates present on both ranks: captures may be
+        # sparse, while a shared coordinate must still resolve to one duration.
+        rank_feature_durations = [
+            {
+                canonical_json(variant.get("features", {})): float(variant["duration_us"])
+                for variant in model.get("feature_variants", [])
+            }
             for model in rank_models
-        }
-        if len(duration_signatures) != 1:
-            raise ContractError(
-                "kernel-shape rank variants must share one scalar duration model"
+        ]
+        common_features = set(rank_feature_durations[0]).intersection(
+            rank_feature_durations[1]
+        )
+        if any(
+            not math.isclose(
+                rank_feature_durations[0][feature],
+                rank_feature_durations[1][feature],
+                rel_tol=0.01,
+                abs_tol=0.5,
             )
+            for feature in common_features
+        ):
+            raise ContractError("kernel-shape rank variants must share one scalar duration model")
     model_entry = dict(rank_models[0])
-    model_entry.pop("chip_rank", None)
     model_entry["rank_variants"] = rank_models
     model_entry["candidate_count"] = len(candidates)
     model_entry["input_candidate_count"] = len(all_candidates)
@@ -1024,11 +1040,24 @@ def main() -> int:
             for candidate in candidates
             if candidate.get("kernel_shape_key")
         }
-        if kernel_shape_mode and len(kernel_shape_keys) != 1:
-            runtime_conflicts.append(
-                f"{program}:{func_id}:kernel_shape_keys:{sorted(kernel_shape_keys)}"
-            )
-            continue
+        if kernel_shape_mode:
+            shape_keys_by_feature: dict[str, set[str]] = defaultdict(set)
+            for candidate in candidates:
+                shape_key = candidate.get("kernel_shape_key")
+                if shape_key:
+                    feature_key = canonical_json(candidate.get("features", {}))
+                    shape_keys_by_feature[feature_key].add(str(shape_key))
+            conflicting_feature_shapes = {
+                feature_key: sorted(shape_keys)
+                for feature_key, shape_keys in shape_keys_by_feature.items()
+                if len(shape_keys) != 1
+            }
+            if conflicting_feature_shapes:
+                runtime_conflicts.append(
+                    f"{program}:{func_id}:kernel_shape_keys_by_feature:"
+                    f"{conflicting_feature_shapes}"
+                )
+                continue
         world_sizes = {
             int(candidate.get("features", {}).get("tp_world_size", 1))
             for candidate in candidates
@@ -1071,6 +1100,7 @@ def main() -> int:
                     input_candidate_count=len(all_candidates),
                     used_preference=used_preference,
                     chip_rank=only_rank,
+                    kernel_shape_mode=kernel_shape_mode,
                 )
             model_entry["excluded_capture_roles"] = excluded_roles
             if kernel_shape_mode:

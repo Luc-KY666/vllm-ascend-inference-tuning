@@ -337,6 +337,18 @@ def main() -> int:
             }
             kernel_names = list(kernel_names_by_subslot.values())
             task_name = "+".join(kernel_names) if kernel_names else f"task_{task_id}"
+            logical_input_shapes: list[list[int]] = []
+            logical_shape_builder = getattr(adapter, "profile_logical_input_shapes", None)
+            if callable(logical_shape_builder):
+                proposed_logical_shapes = logical_shape_builder(
+                    task, task_name, exact_features
+                )
+                if proposed_logical_shapes is not None:
+                    if not isinstance(proposed_logical_shapes, list):
+                        raise ContractError(
+                            "model adapter profile_logical_input_shapes must return a list"
+                        )
+                    logical_input_shapes = proposed_logical_shapes
             block_num = max(1, int(task.get("block_num", 1)))
             duration_samples: list[float] = []
             slot_samples: dict[str, list[float]] = defaultdict(list)
@@ -396,6 +408,11 @@ def main() -> int:
                         **({"chip_rank": chip_rank} if chip_rank is not None else {}),
                         "scope": task.get("scope"),
                         "args": task.get("args", []),
+                        **(
+                            {"logical_input_shapes": logical_input_shapes}
+                            if logical_input_shapes
+                            else {}
+                        ),
                         "external_dependencies": [
                             str(value) for value in sorted(external_dependencies.get(task_id, set()))
                         ],

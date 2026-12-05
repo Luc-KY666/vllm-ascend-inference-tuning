@@ -253,7 +253,7 @@ def should_intercept(task: dict[str, Any]) -> bool:
 
 
 def ordered_input_shapes(task: dict[str, Any]) -> list[list[int]]:
-    """Canonical input tensor shapes ordered by callable argument index."""
+    """Canonical physical and validated logical input shapes by argument order."""
     raw_args = task.get("metadata", {}).get("args", [])
     if not isinstance(raw_args, list):
         raise ContractError("task metadata.args must be a list")
@@ -272,6 +272,24 @@ def ordered_input_shapes(task: dict[str, Any]) -> list[list[int]]:
                 f"task metadata.args[{index}] has invalid index or shape"
             ) from error
         ordered.append((arg_index, shape))
+
+    logical = task.get("metadata", {}).get("logical_input_shapes", [])
+    if logical is None:
+        logical = []
+    if not isinstance(logical, list) or any(
+        not isinstance(shape, list)
+        or not shape
+        or any(type(value) is not int or value < 0 for value in shape)
+        for shape in logical
+    ):
+        raise ContractError(
+            "task metadata.logical_input_shapes must be arrays of non-negative integers"
+        )
+    # Logical view dimensions are canonical identity inputs, appended after the
+    # physical argument shapes. They must be derived from the invocation, not
+    # from caller/site/program or a duration estimator.
+    base_index = len(ordered)
+    ordered.extend((base_index + offset, list(shape)) for offset, shape in enumerate(logical))
     return [shape for _, shape in sorted(ordered)]
 
 

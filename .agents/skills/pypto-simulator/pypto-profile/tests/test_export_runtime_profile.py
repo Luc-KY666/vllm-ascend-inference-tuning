@@ -143,7 +143,21 @@ class ExportRuntimeProfileTests(unittest.TestCase):
             },
         )
 
-    def test_model_adapter_control_output_must_be_structured(self) -> None:
+    def test_logical_input_shapes_extend_canonical_kernel_identity(self) -> None:
+        task = {
+            "metadata": {
+                "args": [{"idx": 0, "type": "INPUT", "shape": [32, 157]}],
+                "logical_input_shapes": [[17], [2080]],
+            }
+        }
+        self.assertEqual(
+            self.exporter.kernel_shape_signature("qwen_paged_attention_aiv", task),
+            {
+                "kernel_name": "qwen_paged_attention_aiv",
+                "ordered_input_shapes": [[32, 157], [17], [2080]],
+            },
+        )
+
         class Adapter:
             @staticmethod
             def profile_control_outputs(task, task_name):

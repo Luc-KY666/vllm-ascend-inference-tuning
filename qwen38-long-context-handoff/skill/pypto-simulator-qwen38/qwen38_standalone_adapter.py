@@ -545,7 +545,7 @@ def validate_latency_feature_projection(
 def validate_simulation_feature_variant(
     child_program: str, features: dict[str, Any]
 ) -> str | None:
-    if child_program == "zero_state":
+    if child_program in {"zero", "zero_state"}:
         required = {"program", "tp_world_size", "mtp_tokens", "prefix_cache"}
         missing = sorted(required - set(features))
         if missing:
@@ -556,6 +556,7 @@ def validate_simulation_feature_variant(
         "packed_greedy_fwd",
         "drafter_fwd",
         "teacher_return_fwd",
+        "target",
     }:
         return f"unsupported dynamic child program {child_program}"
     if "shape_kind" in features:
@@ -783,6 +784,33 @@ def sleep_control_source(outputs: list[dict[str, Any]]) -> str | None:
     }}
 '''
     return None
+
+
+def profile_logical_input_shapes(
+    task: dict[str, Any], task_name: str, exact_features: dict[str, Any]
+) -> list[list[int]]:
+    """Expose Qwen paged-attention's logical KV regime in its shape identity."""
+    if "qwen_paged_attention_aiv" not in task_name and "qwen_paged_attention_aic" not in task_name:
+        return []
+    try:
+        logical_kv_length = int(exact_features["max_position"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(
+            "Qwen paged attention logical identity requires exact max_position"
+        ) from error
+    if logical_kv_length < 1:
+        raise ValueError("Qwen paged attention logical KV length must be positive")
+    signature = exact_features.get("slot_signature")
+    if not isinstance(signature, list) or not signature:
+        raise ValueError("Qwen paged attention logical identity requires slot_signature")
+    ends = {int(row.get("end_position", -1)) for row in signature if isinstance(row, dict)}
+    if ends != {logical_kv_length}:
+        raise ValueError(
+            "Qwen paged attention max_position does not match slot_signature end_position"
+        )
+    block_size = 128
+    logical_page_count = (logical_kv_length + block_size - 1) // block_size
+    return [[logical_page_count], [logical_kv_length]]
 
 
 def profile_control_outputs(task: dict[str, Any], task_name: str) -> list[dict[str, Any]]:
@@ -1616,6 +1644,9 @@ def install_sleep_dispatch(
         if values:
             feature_program_values[child_program] = values
             feature_program_keys[child_program] = [feature_key(value) for value in values]
+    if "zero" in feature_program_values:
+        feature_program_values.setdefault("zero_state", feature_program_values["zero"])
+        feature_program_keys.setdefault("zero_state", feature_program_keys["zero"])
 
     original_assemble = distributed_runner._assemble_chip_callables
     sleep_compile = device_runner._compile_and_assemble

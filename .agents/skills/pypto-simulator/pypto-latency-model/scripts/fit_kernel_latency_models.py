@@ -113,6 +113,31 @@ def _signature_key(signature: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json(signature).encode("utf-8")).hexdigest()[:24]
 
 
+def _invalidated_shape_keys(profile_path: Path, source: dict[str, Any]) -> set[str]:
+    candidates: list[Path] = [profile_path.parent]
+    capture_dir = source.get("capture_dir")
+    if isinstance(capture_dir, str) and capture_dir:
+        candidates.append(Path(capture_dir))
+    keys: set[str] = set()
+    seen: set[Path] = set()
+    for candidate in candidates:
+        for parent in (candidate, *candidate.parents):
+            if parent in seen:
+                continue
+            seen.add(parent)
+            marker = parent / "INVALIDATED_KERNEL_CELLS.json"
+            if not marker.is_file():
+                continue
+            try:
+                payload = read_json(marker)
+            except (OSError, ValueError):
+                continue
+            raw_keys = payload.get("invalidated_kernel_shape_keys", [])
+            if isinstance(raw_keys, list):
+                keys.update(str(value) for value in raw_keys if str(value).strip())
+    return keys
+
+
 def main() -> int:
     args = parse_args()
     if args.min_samples < 1 or args.min_workloads < 1:
@@ -124,6 +149,9 @@ def main() -> int:
     workloads: dict[str, set[str]] = defaultdict(set)
     func_ids: dict[str, set[int]] = defaultdict(set)
     subslots: dict[str, set[str]] = defaultdict(set)
+    invalidated_shape_keys: set[str] = set()
+    invalidated_source_manifests: list[str] = []
+    excluded_samples: dict[str, int] = defaultdict(int)
     source_manifests: list[str] = []
     environments: list[dict[str, Any]] = []
 
@@ -141,6 +169,7 @@ def main() -> int:
                 raise ContractError(f"invalid kernel profile manifest: {path}")
             source_manifests.append(str(path.resolve()))
             source = manifest.get("source", {})
+            source_invalidated = _invalidated_shape_keys(path, source)
             environment = source.get("environment")
             if isinstance(environment, dict):
                 environments.append(environment)
@@ -156,6 +185,12 @@ def main() -> int:
                 key = _signature_key(signature)
                 if str(item.get("kernel_shape_key", "")) != key:
                     raise ContractError(f"kernel sample key does not match signature: {key}")
+                if key in source_invalidated:
+                    invalidated_shape_keys.add(key)
+                    excluded_samples[key] += 1
+                    if str(path.resolve()) not in invalidated_source_manifests:
+                        invalidated_source_manifests.append(str(path.resolve()))
+                    continue
                 if key in groups and groups[key] != signature:
                     raise ContractError(f"kernel shape key collision: {key}")
                 groups[key] = signature
@@ -225,7 +260,7 @@ def main() -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
-    reliable = bool(output_groups) and low_confidence == 0
+    reliable = bool(output_groups) and low_confidence == 0 and not invalidated_shape_keys
     if not reliable and not args.allow_incomplete:
         print(
             f"error: kernel model has {low_confidence} low-confidence shape groups",
@@ -252,6 +287,9 @@ def main() -> int:
         "max_temperature_span_c": args.max_temperature_span_c,
         "environment_audit": audit,
         "source_manifests": source_manifests,
+        "invalidated_kernel_shape_keys": sorted(invalidated_shape_keys),
+        "invalidated_source_manifests": sorted(set(invalidated_source_manifests)),
+        "excluded_invalidated_sample_counts": dict(sorted(excluded_samples.items())),
         "kernel_shape_count": len(output_groups),
         "low_confidence_shape_count": low_confidence,
         "groups": output_groups,
@@ -271,6 +309,8 @@ def main() -> int:
             "low_confidence_shape_count": low_confidence,
             "strict_ready": reliable,
             "thermal_risk": thermal_risk,
+            "invalidated_kernel_shape_keys": sorted(invalidated_shape_keys),
+            "excluded_invalidated_sample_counts": dict(sorted(excluded_samples.items())),
         },
     )
     print(args.output / "kernel_model_manifest.json")
