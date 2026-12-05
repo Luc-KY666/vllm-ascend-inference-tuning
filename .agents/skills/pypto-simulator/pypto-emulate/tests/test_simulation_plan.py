@@ -367,6 +367,24 @@ class SimulationPlanTests(unittest.TestCase):
         self.assertIsNone(prediction)
         self.assertIn("missing exact kernel latency context", kind)
 
+        legacy_group = {
+            "kernel_shape_key": key,
+            "signature": signature,
+            "confidence": "measured",
+            "median_duration_us": 1_100.0,
+        }
+        task["features"]["position"] = 14_368
+        for legacy_model in ({"groups": [legacy_group]}, None):
+            prediction, kind, _ = module._kernel_task_prediction(
+                task,
+                {key: legacy_group},
+                "median",
+                model_manifest=legacy_model,
+                adapter=Adapter(),
+            )
+            self.assertIsNone(prediction)
+            self.assertIn("requires conditioned model evidence", kind)
+
     def test_kernel_estimator_overrides_require_exact_unique_names(self) -> None:
         spec = importlib.util.spec_from_file_location("simulation_plan_kernel_override", PLAN)
         self.assertIsNotNone(spec)

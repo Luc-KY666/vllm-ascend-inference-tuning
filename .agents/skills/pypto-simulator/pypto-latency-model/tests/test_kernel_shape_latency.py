@@ -102,6 +102,47 @@ class KernelShapeLatencyTests(unittest.TestCase):
                 self.model, signature, "median", {"position": 8_224}
             )
 
+    def test_context_rejects_legacy_unconditioned_exact_group(self) -> None:
+        signature = {
+            "kernel_name": "attention",
+            "ordered_input_shapes": [[4096, 128], [32]],
+        }
+        with self.assertRaisesRegex(
+            KernelShapeResolutionError, "requires conditioned model evidence"
+        ):
+            resolve_kernel_shape(
+                self.model,
+                signature,
+                "median",
+                {"position": 32},
+            )
+
+    def test_context_rejects_shape_interpolation(self) -> None:
+        with self.assertRaisesRegex(
+            KernelShapeResolutionError, "exact conditioned kernel shape"
+        ):
+            resolve_kernel_shape(
+                self.model,
+                {
+                    "kernel_name": "attention",
+                    "ordered_input_shapes": [[8192, 128], [64]],
+                },
+                "median",
+                {"position": 8_224},
+            )
+
+    def test_empty_context_is_rejected_for_unconditioned_group(self) -> None:
+        with self.assertRaisesRegex(KernelShapeResolutionError, "non-empty object"):
+            resolve_kernel_shape(
+                self.model,
+                {
+                    "kernel_name": "attention",
+                    "ordered_input_shapes": [[4096, 128], [32]],
+                },
+                "median",
+                {},
+            )
+
     def test_non_collinear_shape_is_rejected(self) -> None:
         with self.assertRaisesRegex(KernelShapeResolutionError, "collinear bracket"):
             resolve_kernel_shape(

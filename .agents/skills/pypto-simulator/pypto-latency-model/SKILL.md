@@ -62,7 +62,7 @@ python scripts/validate_kernel_profile_model.py \
 
 ## 插值
 
-默认 exact-only。shape interpolation仅适用于没有 `duration_conditioning` 的普通 kernel。adapter latency context始终 exact-only，不允许 position/context插值或外推。`--enable-collinear-shape-interpolation` 只声明以下受限能力：同一个 exact kernel name、相同 ordered-input shape schema、两个 measured anchor之间，查询 shape的所有变化维度必须共享同一个线性 fraction。resolver只对 scalar duration做线性组合，operator identity仍是完整 `(kernel_name, ordered_input_shapes)`。
+默认 exact-only。shape interpolation仅适用于没有 `duration_conditioning`、且 adapter没有为查询返回 latency context的普通 kernel。adapter返回非空 context时，legacy unconditioned group、缺失 exact shape、缺失 exact context point以及所有 shape/context插值都必须 fail closed。`--enable-collinear-shape-interpolation` 只声明以下受限能力：同一个 exact kernel name、相同 ordered-input shape schema、两个 measured anchor之间，查询 shape的所有变化维度必须共享同一个线性 fraction。resolver只对 scalar duration做线性组合，operator identity仍是完整 `(kernel_name, ordered_input_shapes)`。
 
 ```bash
 python scripts/fit_kernel_latency_models.py \

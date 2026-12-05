@@ -69,7 +69,7 @@ leader-only只适用于设计上的 owner program，不能掩盖缺失的 model 
 
 ## Feature 与性能分离
 
-control feature可包含 program、phase、batch、Q/P、KV page、routing和rank placement，用于选择 control family。performance operator identity固定为 `(kernel_name, ordered_input_shapes)`。普通 kernel只按该 identity选择 duration；adapter注册的 value-dependent kernel还必须 exact命中 `kernel_latency_context`。rank-specific control output允许，rank-specific duration context禁止。
+control feature可包含 program、phase、batch、Q/P、KV page、routing和rank placement，用于选择 control family。performance operator identity固定为 `(kernel_name, ordered_input_shapes)`。普通 kernel只按该 identity选择 duration；adapter注册的 value-dependent kernel还必须 exact命中 `kernel_latency_context`。adapter一旦为查询返回 context，旧式 unconditioned model不得作为 fallback，shape/context interpolation也不得启用。rank-specific control output允许，rank-specific duration context禁止。
 
 ## Collective
 

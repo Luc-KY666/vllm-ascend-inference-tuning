@@ -363,7 +363,12 @@ def _kernel_task_prediction(
             ):
                 return None, "invalid_kernel_latency_context", keys
         try:
-            if model_manifest is None and key in groups:
+            if (
+                model_manifest is None
+                and key in groups
+                and latency_context is None
+                and groups[key].get("duration_conditioning") is None
+            ):
                 exact_group = groups[key]
                 duration_field = f"{selected_estimator}_duration_us"
                 if duration_field not in exact_group:

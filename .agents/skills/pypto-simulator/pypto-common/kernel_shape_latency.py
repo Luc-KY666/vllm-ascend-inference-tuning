@@ -72,6 +72,12 @@ def resolve_kernel_shape(
     if not isinstance(groups, list):
         raise KernelShapeResolutionError("kernel model groups must be an array")
     duration_field = f"{estimator}_duration_us"
+    if latency_context is not None and (
+        not isinstance(latency_context, dict) or not latency_context
+    ):
+        raise KernelShapeResolutionError(
+            "kernel latency context must be a non-empty object"
+        )
     candidates = [
         group
         for group in groups
@@ -91,6 +97,10 @@ def resolve_kernel_shape(
         group = exact[0]
         method = "exact_kernel_shape"
         conditioning = group.get("duration_conditioning")
+        if latency_context is not None and conditioning is None:
+            raise KernelShapeResolutionError(
+                "kernel latency context requires conditioned model evidence"
+            )
         if conditioning is not None:
             if (
                 not isinstance(conditioning, dict)
@@ -123,6 +133,10 @@ def resolve_kernel_shape(
             "fraction": None,
         }
 
+    if latency_context is not None:
+        raise KernelShapeResolutionError(
+            "kernel latency context requires an exact conditioned kernel shape"
+        )
     interpolation = manifest.get("shape_interpolation", {})
     allowed = interpolation.get("kernel_names", []) if isinstance(interpolation, dict) else []
     if (
