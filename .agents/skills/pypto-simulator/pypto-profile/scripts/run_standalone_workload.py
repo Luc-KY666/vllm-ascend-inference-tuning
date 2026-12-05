@@ -494,17 +494,27 @@ def _hook_bootstrap_source(
 
 
 def _unexpected_output_entries(output: Path) -> list[Path]:
-    preexisting = list(output.iterdir()) if output.exists() else []
+    preexisting = (
+        sorted(
+            output.iterdir(),
+            key=lambda path: (path.stat().st_mtime_ns, str(path)),
+        )
+        if output.exists()
+        else []
+    )
     declared_control = os.environ.get("PYPTO_STANDALONE_TIMEWARP_CONTROL", "").strip()
-    allowed_control = Path(declared_control).resolve() if declared_control else None
-    expected_control = output / "timewarp-control.json"
+    if not declared_control:
+        return preexisting
+    allowed_control = Path(declared_control).resolve()
+    expected_control = (output / "timewarp-control.json").resolve()
     return [
         path
         for path in preexisting
-        if allowed_control is None
-        or path.resolve() != allowed_control
-        or path.resolve() != expected_control
-        or not path.is_file()
+        if not (
+            path.resolve() == allowed_control
+            and path.resolve() == expected_control
+            and path.is_file()
+        )
     ]
 
 

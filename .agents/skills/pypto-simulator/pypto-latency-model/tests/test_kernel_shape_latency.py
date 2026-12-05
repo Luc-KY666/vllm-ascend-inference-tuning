@@ -102,7 +102,23 @@ class KernelShapeLatencyTests(unittest.TestCase):
                 self.model, signature, "median", {"position": 8_224}
             )
 
-    def test_non_collinear_shape_is_rejected(self) -> None:
+    def test_legacy_unconditioned_group_rejects_nonempty_context(self) -> None:
+        model = {
+            "groups": [
+                _group("legacy", "paged_attention", [[4], [32, 157]], 1_100.0),
+            ],
+        }
+        with self.assertRaisesRegex(KernelShapeResolutionError, "legacy unconditioned"):
+            resolve_kernel_shape(
+                model,
+                {
+                    "kernel_name": "paged_attention",
+                    "ordered_input_shapes": [[4], [32, 157]],
+                },
+                "median",
+                {"phase": "prefill", "slot_token_positions": [[2048, 32]]},
+            )
+
         with self.assertRaisesRegex(KernelShapeResolutionError, "collinear bracket"):
             resolve_kernel_shape(
                 self.model,

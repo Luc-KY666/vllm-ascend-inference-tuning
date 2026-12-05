@@ -113,6 +113,42 @@ def _signature_key(signature: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json(signature).encode("utf-8")).hexdigest()[:24]
 
 
+def _validate_source_evidence(profile_path: Path, source: dict[str, Any]) -> None:
+    candidates: list[Path] = [profile_path.parent]
+    capture_dir = source.get("capture_dir")
+    if isinstance(capture_dir, str) and capture_dir:
+        candidates.append(Path(capture_dir))
+    seen: set[Path] = set()
+    for candidate in candidates:
+        for parent in (candidate, *candidate.parents):
+            if parent in seen:
+                continue
+            seen.add(parent)
+            for marker in sorted(parent.glob("INVALIDATED*.json")):
+                try:
+                    payload = read_json(marker)
+                except (OSError, ValueError) as error:
+                    raise ContractError(
+                        f"invalid invalidation marker: {marker}: {error}"
+                    ) from error
+                raise ContractError(
+                    f"profile evidence is invalidated by marker: {marker}"
+                )
+            audit = parent / "profile_capture_audit.json"
+            if not audit.is_file():
+                continue
+            try:
+                payload = read_json(audit)
+            except (OSError, ValueError) as error:
+                raise ContractError(
+                    f"invalid profile capture audit: {audit}: {error}"
+                ) from error
+            if payload.get("status") != "accepted":
+                raise ContractError(
+                    f"profile capture audit is not accepted: {audit}"
+                )
+
+
 def main() -> int:
     args = parse_args()
     if args.min_samples < 1 or args.min_workloads < 1:
@@ -142,6 +178,7 @@ def main() -> int:
                 raise ContractError(f"invalid kernel profile manifest: {path}")
             source_manifests.append(str(path.resolve()))
             source = manifest.get("source", {})
+            _validate_source_evidence(path, source)
             environment = source.get("environment")
             if isinstance(environment, dict):
                 environments.append(environment)
@@ -296,6 +333,13 @@ def main() -> int:
         return 3
     args.output.mkdir(parents=True, exist_ok=True)
     interpolation_kernel_names: list[str] = []
+    required_latency_context_kernels = sorted(
+        {
+            str(group["signature"]["kernel_name"])
+            for group in output_groups
+            if "duration_conditioning" in group
+        }
+    )
     if args.enable_collinear_shape_interpolation:
         shape_counts: dict[str, int] = defaultdict(int)
         for group in output_groups:
@@ -317,6 +361,12 @@ def main() -> int:
         "source_manifests": source_manifests,
         "kernel_shape_count": len(output_groups),
         "conditioned_point_count": conditioned_point_count,
+        "required_latency_context_kernels": required_latency_context_kernels,
+        "latency_context_contract": {
+            "method": "exact_adapter_latency_context_v1",
+            "selection": "exact_only",
+            "required_kernels": required_latency_context_kernels,
+        },
         "low_confidence_shape_count": low_confidence,
         "groups": output_groups,
         "shape_interpolation": {
@@ -333,6 +383,7 @@ def main() -> int:
             "schema_version": 1,
             "kernel_shape_count": len(output_groups),
             "conditioned_point_count": conditioned_point_count,
+            "required_latency_context_kernels": required_latency_context_kernels,
             "low_confidence_shape_count": low_confidence,
             "strict_ready": reliable,
             "thermal_risk": thermal_risk,

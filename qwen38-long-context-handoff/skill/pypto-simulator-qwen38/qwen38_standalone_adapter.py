@@ -457,6 +457,10 @@ def required_virtual_memory_operations() -> list[str]:
     return []
 
 
+def required_latency_context_kernels() -> list[str]:
+    return ["qwen_paged_attention_aic", "qwen_paged_attention_aiv"]
+
+
 def kernel_latency_context(
     kernel_name: str, runtime_features: dict[str, Any]
 ) -> dict[str, Any] | None:

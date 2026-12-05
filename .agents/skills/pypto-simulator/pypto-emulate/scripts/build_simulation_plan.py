@@ -684,10 +684,7 @@ def _build_kernel_model(
         canonical_json(candidate["control_outputs"]): candidate["control_outputs"]
         for candidate in candidates
     }
-    feature_keys = {
-        canonical_json(candidate.get("features", {})) for candidate in candidates
-    }
-    if len(controls_by_value) != 1 and len(feature_keys) == 1:
+    if len(controls_by_value) != 1:
         raise ContractError("conflicting control outputs")
     durations = [float(candidate["duration_us"]) for candidate in candidates]
     feature_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -764,7 +761,7 @@ def _build_rank_partitioned_kernel_model(
         }
         if len(duration_signatures) != 1:
             raise ContractError(
-                "kernel-shape rank variants must share one scalar duration model"
+                "kernel-shape rank variants must share one scalar duration model across all ranks"
             )
     model_entry = dict(rank_models[0])
     model_entry.pop("chip_rank", None)
@@ -791,6 +788,38 @@ def main() -> int:
         model = read_json(args.model_manifest)
         for profile in profiles:
             validate_profile_manifest(profile)
+        required_context_builder = getattr(
+            adapter, "required_latency_context_kernels", None
+        )
+        if callable(required_context_builder) and model.get("kind") == "pypto_kernel_latency_model":
+            required_context_kernels_raw = required_context_builder()
+            if not isinstance(required_context_kernels_raw, list) or any(
+                not isinstance(kernel_name, str) or not kernel_name
+                for kernel_name in required_context_kernels_raw
+            ):
+                raise ContractError(
+                    "adapter returned an invalid required latency-context kernel list"
+                )
+            required_context_kernels = set(required_context_kernels_raw)
+            declared_context_kernels_raw = model.get(
+                "required_latency_context_kernels"
+            )
+            if not isinstance(declared_context_kernels_raw, list) or any(
+                not isinstance(kernel_name, str) or not kernel_name
+                for kernel_name in declared_context_kernels_raw
+            ):
+                raise ContractError(
+                    "kernel latency model has no valid latency-context declaration"
+                )
+            declared_context_kernels = set(declared_context_kernels_raw)
+            missing_context_declarations = sorted(
+                required_context_kernels - declared_context_kernels
+            )
+            if missing_context_declarations:
+                raise ContractError(
+                    "kernel latency model lacks required latency-context declarations: "
+                    f"{missing_context_declarations}"
+                )
         if any(profile["model"] != profiles[0]["model"] for profile in profiles[1:]):
             raise ContractError("profile manifests must describe the same model")
         kernel_shape_mode = model.get("kind") == "pypto_kernel_latency_model"

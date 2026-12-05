@@ -485,7 +485,12 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "dense-zero-based"):
             self.adapter._project_timewarp_bqp_features(permuted)
 
-    def test_paged_attention_latency_context_preserves_operator_identity(self) -> None:
+    def test_required_latency_context_kernels_are_declared(self) -> None:
+        self.assertEqual(
+            self.adapter.required_latency_context_kernels(),
+            ["qwen_paged_attention_aic", "qwen_paged_attention_aiv"],
+        )
+
         exact = {
             "phase": "prefill",
             "slot_signature": [

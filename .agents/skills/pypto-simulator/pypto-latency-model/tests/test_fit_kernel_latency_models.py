@@ -78,7 +78,8 @@ class FitKernelLatencyModelsTests(unittest.TestCase):
             model = json.loads((output / "kernel_model_manifest.json").read_text())
 
         self.assertEqual(model["kind"], "pypto_kernel_latency_model")
-        self.assertEqual(model["kernel_shape_count"], 2)
+        self.assertEqual(model["required_latency_context_kernels"], [])
+        self.assertEqual(model["latency_context_contract"]["selection"], "exact_only")
         self.assertEqual({group["workload_count"] for group in model["groups"]}, {3})
         durations = {
             tuple(group["signature"]["ordered_input_shapes"][0]): group["median_duration_us"]
@@ -142,7 +143,10 @@ class FitKernelLatencyModelsTests(unittest.TestCase):
             model = json.loads((output / "kernel_model_manifest.json").read_text())
 
         self.assertEqual(model["kernel_shape_count"], 1)
-        self.assertEqual(model["conditioned_point_count"], 2)
+        self.assertEqual(
+            model["required_latency_context_kernels"], ["rms_norm"]
+        )
+        self.assertEqual(model["latency_context_contract"]["required_kernels"], ["rms_norm"])
         group = model["groups"][0]
         self.assertNotIn("median_duration_us", group)
         points = group["duration_conditioning"]["points"]
@@ -155,7 +159,40 @@ class FitKernelLatencyModelsTests(unittest.TestCase):
         self.assertEqual(durations, {32: 1101.0, 14368: 13001.0})
         self.assertEqual({canonical(point["latency_context"]) for point in points}, {canonical(value) for value in contexts})
 
-    def test_block_configuration_is_audited_but_not_a_duration_input(self) -> None:
+    def test_corrupt_invalidation_marker_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / "INVALIDATED_KERNEL_CELLS.json"
+            marker.write_text("{not-json", encoding="utf-8")
+            manifest = root / "profile.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "kind": "pypto_kernel_profile",
+                        "performance_contract": "duration_by_kernel_name_and_ordered_input_shapes",
+                        "source": {"workload_id": "workload-a"},
+                        "kernel_samples": [sample([16, 5120], 8.0, "workload-a")],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [
+                    "python3",
+                    str(FIT),
+                    "--manifest",
+                    str(manifest),
+                    "--output",
+                    str(root / "model"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("invalid invalidation marker", completed.stderr)
+
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             manifest = root / "profile.json"

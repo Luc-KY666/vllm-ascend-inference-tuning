@@ -91,7 +91,12 @@ def resolve_kernel_shape(
         group = exact[0]
         method = "exact_kernel_shape"
         conditioning = group.get("duration_conditioning")
-        if conditioning is not None:
+        if conditioning is None:
+            if isinstance(latency_context, dict) and latency_context:
+                raise KernelShapeResolutionError(
+                    "legacy unconditioned kernel group cannot resolve a latency context"
+                )
+        else:
             if (
                 not isinstance(conditioning, dict)
                 or conditioning.get("method") != "exact_adapter_latency_context_v1"
