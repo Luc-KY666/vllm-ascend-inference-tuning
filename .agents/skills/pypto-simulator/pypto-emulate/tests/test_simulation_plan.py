@@ -112,7 +112,33 @@ class SimulationPlanTests(unittest.TestCase):
         self.assertNotIn("block_duration_mapping", variant)
         self.assertNotIn("block_duration_us_by_subslot", variant)
 
-    def test_preferred_capture_role_isolated_per_callable(self) -> None:
+    def test_kernel_feature_variant_binds_one_exact_shape_key(self) -> None:
+        spec = importlib.util.spec_from_file_location("simulation_plan_shape_variant", PLAN)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        candidates = [
+            {
+                "duration_us": 5.0,
+                "features": {"phase": "prefill", "max_position": 4_128},
+                "kernel_shape_key": "shape-a",
+                "control_outputs": [],
+            },
+            {
+                "duration_us": 7.0,
+                "features": {"phase": "prefill", "max_position": 4_128},
+                "kernel_shape_key": "shape-a",
+                "control_outputs": [],
+            },
+        ]
+        variant = module._feature_variant(candidates)
+        self.assertEqual(variant["kernel_shape_key"], "shape-a")
+        with self.assertRaisesRegex(module.ContractError, "one kernel shape key"):
+            module._feature_variant(
+                [candidates[0], {**candidates[1], "kernel_shape_key": "shape-b"}]
+            )
+
         spec = importlib.util.spec_from_file_location("simulation_plan", PLAN)
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)

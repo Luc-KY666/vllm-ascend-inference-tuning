@@ -67,6 +67,50 @@ def test_generated_predicates_prove_every_mixed_child_inactive(tmp_path: Path) -
     assert report["contract"]["row_derivations"]["rows_inline100"]["tensor"] == "normalized"
 
 
+def test_multi_extent_proof_requires_every_supported_extent(tmp_path: Path) -> None:
+    module = _load()
+    plan = tmp_path / "plan.json"
+    source = tmp_path / "model.cpp"
+    plan.write_text(
+        json.dumps(
+            {
+                "kernel_models": [
+                    {"program": "model_fwd", "func_id": 3, "fail_closed": True},
+                    {"program": "model_fwd", "func_id": 4, "fail_closed": True},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    source.write_text(
+        """void entry() {
+    int64_t rows_inline100 = (int64_t)hidden.shapes[0];
+    if ((2048 <= rows_inline100)) {
+        rt_submit_aiv_task(3, params);
+    }
+    int64_t rows_inline200 = (int64_t)selected_hidden.shapes[0];
+    if ((32 <= rows_inline200)) {
+        rt_submit_aiv_task(4, params);
+    }
+}
+""",
+        encoding="ascii",
+    )
+
+    report = module.build_multi_extent_report(
+        plan,
+        source,
+        "model_fwd",
+        {"rows_inline200": 16},
+        row_extents=[16, 64, 4096],
+    )
+
+    assert report["strict_ready"] is False
+    assert report["reachable_callable_ids"] == ["model_fwd:3"]
+    assert report["proven_inactive_callable_ids"] == ["model_fwd:4"]
+    assert report["contract"]["row_extents"] == [16, 64, 4096]
+
+
 def test_reachable_or_unknown_site_is_not_proven(tmp_path: Path) -> None:
     module = _load()
     plan = tmp_path / "plan.json"

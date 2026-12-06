@@ -113,12 +113,15 @@ def _signature_key(signature: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json(signature).encode("utf-8")).hexdigest()[:24]
 
 
-def _validate_source_evidence(profile_path: Path, source: dict[str, Any]) -> None:
+def _validate_source_evidence(
+    profile_path: Path, source: dict[str, Any]
+) -> set[str]:
     candidates: list[Path] = [profile_path.parent]
     capture_dir = source.get("capture_dir")
     if isinstance(capture_dir, str) and capture_dir:
         candidates.append(Path(capture_dir))
     seen: set[Path] = set()
+    invalidated_keys: set[str] = set()
     for candidate in candidates:
         for parent in (candidate, *candidate.parents):
             if parent in seen:
@@ -131,9 +134,22 @@ def _validate_source_evidence(profile_path: Path, source: dict[str, Any]) -> Non
                     raise ContractError(
                         f"invalid invalidation marker: {marker}: {error}"
                     ) from error
-                raise ContractError(
-                    f"profile evidence is invalidated by marker: {marker}"
-                )
+                if marker.name != "INVALIDATED_KERNEL_CELLS.json":
+                    raise ContractError(
+                        f"profile evidence is invalidated by marker: {marker}"
+                    )
+                keys = payload.get("invalidated_kernel_shape_keys")
+                if (
+                    payload.get("schema_version") != 1
+                    or payload.get("kind") != "invalidated_kernel_cell"
+                    or payload.get("status") != "invalidated"
+                    or payload.get("exclude_from_fit") is not True
+                    or not isinstance(keys, list)
+                    or not keys
+                    or any(not isinstance(key, str) or not key for key in keys)
+                ):
+                    raise ContractError(f"invalid kernel-cell marker schema: {marker}")
+                invalidated_keys.update(keys)
             audit = parent / "profile_capture_audit.json"
             if not audit.is_file():
                 continue
@@ -147,6 +163,7 @@ def _validate_source_evidence(profile_path: Path, source: dict[str, Any]) -> Non
                 raise ContractError(
                     f"profile capture audit is not accepted: {audit}"
                 )
+    return invalidated_keys
 
 
 def main() -> int:
@@ -178,7 +195,7 @@ def main() -> int:
                 raise ContractError(f"invalid kernel profile manifest: {path}")
             source_manifests.append(str(path.resolve()))
             source = manifest.get("source", {})
-            _validate_source_evidence(path, source)
+            invalidated_keys = _validate_source_evidence(path, source)
             environment = source.get("environment")
             if isinstance(environment, dict):
                 environments.append(environment)
@@ -198,6 +215,11 @@ def main() -> int:
                     raise ContractError(f"kernel shape key collision: {key}")
                 groups[key] = signature
                 context = item.get("latency_context")
+                if key in invalidated_keys and context is None:
+                    raise ContractError(
+                        "unconditioned kernel sample is explicitly invalidated by "
+                        f"source evidence: {key}"
+                    )
                 if context is not None and (
                     not isinstance(context, dict) or not context
                 ):

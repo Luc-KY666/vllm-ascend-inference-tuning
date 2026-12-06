@@ -441,6 +441,21 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
             self.adapter.validate_latency_feature_projection(exact, projected)
         )
         self.assertEqual(self.adapter.project_runtime_features(exact), projected)
+        incomplete = {
+            **exact,
+            "slot_signature": [
+                {**row, "completes_prefill": False}
+                for row in exact["slot_signature"]
+            ],
+        }
+        self.assertEqual(
+            self.adapter.normalize_sleep_features("model_fwd", exact),
+            self.adapter.normalize_sleep_features("model_fwd", incomplete),
+        )
+        self.assertNotIn(
+            "completes_prefill",
+            self.adapter.normalize_sleep_features("model_fwd", exact),
+        )
         ragged = {
             **exact,
             "slot_signature": [

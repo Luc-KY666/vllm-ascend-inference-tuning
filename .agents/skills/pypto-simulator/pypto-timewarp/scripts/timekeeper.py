@@ -306,6 +306,16 @@ class TimeKeeper:
             self._trace("measurement_begin")
             return now
 
+    def end_measurement(self) -> int:
+        with self._condition:
+            if self._steps or self.output_pending:
+                raise RuntimeError(
+                    "cannot end measurement with pending steps or outputs"
+                )
+            now = self.clock.now_ns()
+            self._trace("measurement_end")
+            return now
+
     def snapshot(self) -> dict[str, Any]:
         with self._condition:
             return {
@@ -396,6 +406,8 @@ class TimeKeeperServer(socketserver.ThreadingUnixStreamServer):
             }
         if command == "begin_measurement":
             return {"now_ns": self.keeper.begin_measurement()}
+        if command == "end_measurement":
+            return {"now_ns": self.keeper.end_measurement()}
         if command == "snapshot":
             return {"snapshot": self.keeper.snapshot()}
         raise ValueError(f"unknown command: {command!r}")

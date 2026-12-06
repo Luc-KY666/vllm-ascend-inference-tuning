@@ -653,9 +653,18 @@ def _feature_variant(candidates: list[dict[str, Any]]) -> dict[str, Any]:
     }
     if len(controls_by_value) != 1:
         raise ContractError("conflicting control outputs within one feature variant")
+    raw_shape_keys = [candidate.get("kernel_shape_key") for candidate in candidates]
+    shape_keys = {str(key) for key in raw_shape_keys if key}
+    if shape_keys and (
+        len(shape_keys) != 1 or any(not key for key in raw_shape_keys)
+    ):
+        raise ContractError(
+            "one exact feature variant must bind exactly one kernel shape key"
+        )
     return {
         "features": dict(candidates[0].get("features", {})),
         "duration_us": float(statistics.median(durations)),
+        **({"kernel_shape_key": next(iter(shape_keys))} if shape_keys else {}),
         "control_outputs": next(iter(controls_by_value.values())),
     }
 
@@ -752,8 +761,13 @@ def _build_rank_partitioned_kernel_model(
                     "duration_us": model["duration_us"],
                     "min_duration_us": model["min_duration_us"],
                     "max_duration_us": model["max_duration_us"],
-                    "feature_durations_us": [
-                        variant["duration_us"] for variant in model["feature_variants"]
+                    "feature_variants": [
+                        {
+                            "features": variant["features"],
+                            "duration_us": variant["duration_us"],
+                            "kernel_shape_key": variant.get("kernel_shape_key"),
+                        }
+                        for variant in model["feature_variants"]
                     ],
                 }
             )
@@ -1077,10 +1091,8 @@ def main() -> int:
             for candidate in candidates
             if candidate.get("kernel_shape_key")
         }
-        if kernel_shape_mode and len(kernel_shape_keys) != 1:
-            runtime_conflicts.append(
-                f"{program}:{func_id}:kernel_shape_keys:{sorted(kernel_shape_keys)}"
-            )
+        if kernel_shape_mode and not kernel_shape_keys:
+            runtime_conflicts.append(f"{program}:{func_id}:missing_kernel_shape_key")
             continue
         world_sizes = {
             int(candidate.get("features", {}).get("tp_world_size", 1))
@@ -1127,7 +1139,9 @@ def main() -> int:
                 )
             model_entry["excluded_capture_roles"] = excluded_roles
             if kernel_shape_mode:
-                model_entry["kernel_shape_key"] = next(iter(kernel_shape_keys))
+                if len(kernel_shape_keys) == 1:
+                    model_entry["kernel_shape_key"] = next(iter(kernel_shape_keys))
+                model_entry["kernel_shape_keys"] = sorted(kernel_shape_keys)
                 model_entry["performance_contract"] = (
                     "duration_by_kernel_name_and_ordered_input_shapes"
                 )

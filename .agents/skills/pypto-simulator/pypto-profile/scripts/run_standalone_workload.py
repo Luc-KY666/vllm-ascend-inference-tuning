@@ -57,7 +57,9 @@ def _wait_ready(base_url: str, process: subprocess.Popen[Any], timeout: float) -
     raise TimeoutError(f"standalone server did not become ready: {last_error!r}")
 
 
-def _begin_measurement_if_timewarp(control_path: Path | None = None) -> bool:
+def _timewarp_measurement_command(
+    command: str, control_path: Path | None = None
+) -> bool:
     socket_path = os.environ.get("PYPTO_TIMEWARP_SOCKET")
     if not socket_path and control_path is not None and control_path.is_file():
         control = json.loads(control_path.read_text(encoding="utf-8"))
@@ -66,15 +68,25 @@ def _begin_measurement_if_timewarp(control_path: Path | None = None) -> bool:
         socket_path = str(control.get("socket_path", ""))
     if not socket_path:
         return False
-    request = json.dumps({"command": "begin_measurement"}).encode("ascii") + b"\n"
+    request = json.dumps({"command": command}).encode("ascii") + b"\n"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(30.0)
         client.connect(socket_path)
         client.sendall(request)
         response = json.loads(client.makefile("rb").readline())
     if not response.get("ok"):
-        raise RuntimeError(str(response.get("error", "timewarp measurement reset failed")))
+        raise RuntimeError(
+            str(response.get("error", f"timewarp {command} failed"))
+        )
     return True
+
+
+def _begin_measurement_if_timewarp(control_path: Path | None = None) -> bool:
+    return _timewarp_measurement_command("begin_measurement", control_path)
+
+
+def _end_measurement_if_timewarp(control_path: Path | None = None) -> bool:
+    return _timewarp_measurement_command("end_measurement", control_path)
 
 
 def _npu_processes(device: int) -> list[int]:
@@ -679,6 +691,7 @@ def main() -> int:
     responses: list[dict[str, Any]] = []
     warmup_responses: list[dict[str, Any]] = []
     measurement_reset = False
+    measurement_ended = False
     started_ns = time.monotonic_ns()
     child_env = None
     bootstrap_context = None
@@ -786,6 +799,10 @@ def main() -> int:
                     args.require_exact_completion,
                     request_offsets_ms,
                 )
+                if measurement_reset:
+                    measurement_ended = _end_measurement_if_timewarp(
+                        timewarp_control_path
+                    )
                 metrics = _request(f"{args.base_url.rstrip('/')}/metrics", timeout=30.0)
             finally:
                 process.terminate()
@@ -817,6 +834,7 @@ def main() -> int:
         "warmup_requests": warmup_responses,
         "warmup_execution": warmup_execution,
         "timewarp_measurement_reset": measurement_reset,
+        "timewarp_measurement_ended": measurement_ended,
         "timewarp_measurement_control": (
             str(timewarp_control_path) if timewarp_control_path.is_file() else None
         ),

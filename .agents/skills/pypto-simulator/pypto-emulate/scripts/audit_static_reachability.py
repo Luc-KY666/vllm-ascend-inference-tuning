@@ -46,9 +46,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--row-extent",
         type=int,
+        action="append",
         help=(
-            "bind generated rows_inline* variables assigned from tensor.shapes[0] to this "
-            "fixed allocated-row extent"
+            "bind generated rows_inline* variables assigned from tensor.shapes[0] to an "
+            "exact allocated-row extent; repeat for every supported extent"
         ),
     )
     parser.add_argument("--output", type=Path, required=True)
@@ -227,7 +228,7 @@ def build_report(
         if row_extent <= 0:
             raise ReachabilityError("--row-extent must be positive")
         for name in row_derivations:
-            symbols[name] = row_extent
+            symbols.setdefault(name, row_extent)
 
     targets = sorted(
         int(entry["func_id"])
@@ -341,16 +342,114 @@ def build_report(
     }
 
 
+def build_multi_extent_report(
+    plan_path: Path,
+    orchestration_path: Path,
+    program: str,
+    explicit_symbols: dict[str, int],
+    row_extents: list[int],
+) -> dict[str, Any]:
+    if not row_extents:
+        raise ReachabilityError("at least one row extent is required")
+    if len(set(row_extents)) != len(row_extents):
+        raise ReachabilityError("duplicate --row-extent values are not allowed")
+    scenarios = [
+        build_report(
+            plan_path,
+            orchestration_path,
+            program,
+            explicit_symbols,
+            row_extent,
+        )
+        for row_extent in sorted(row_extents)
+    ]
+    targets = scenarios[0]["target_callable_ids"]
+    if any(scenario["target_callable_ids"] != targets for scenario in scenarios[1:]):
+        raise ReachabilityError("row-extent scenarios disagree on target callables")
+
+    results = []
+    proven = []
+    reachable = []
+    unresolved = []
+    for callable_id in targets:
+        scenario_results = []
+        statuses = []
+        for scenario in scenarios:
+            result = next(
+                item
+                for item in scenario["callable_results"]
+                if item["callable_id"] == callable_id
+            )
+            statuses.append(result["status"])
+            scenario_results.append(
+                {
+                    "row_extent": scenario["contract"]["row_extent"],
+                    "status": result["status"],
+                    "submit_sites": result["submit_sites"],
+                }
+            )
+        if all(status.startswith("proven_unreachable") for status in statuses):
+            status = "proven_unreachable_all_row_extents"
+            proven.append(callable_id)
+        elif "reachable" in statuses:
+            status = "reachable"
+            reachable.append(callable_id)
+        else:
+            status = "unresolved"
+            unresolved.append(callable_id)
+        results.append(
+            {
+                "callable_id": callable_id,
+                "func_id": int(callable_id.rsplit(":", 1)[1]),
+                "status": status,
+                "row_extent_scenarios": scenario_results,
+            }
+        )
+
+    first = scenarios[0]
+    return {
+        "schema_version": 1,
+        "producer": "pypto-static-reachability-audit",
+        "program": program,
+        "source_plan": first["source_plan"],
+        "orchestration_source": first["orchestration_source"],
+        "contract": {
+            "explicit_symbols": dict(sorted(explicit_symbols.items())),
+            "row_extent": None,
+            "row_extents": sorted(row_extents),
+            "scenario_contracts": [scenario["contract"] for scenario in scenarios],
+        },
+        "target_callable_ids": targets,
+        "proven_inactive_callable_ids": proven,
+        "unresolved_callable_ids": unresolved,
+        "reachable_callable_ids": reachable,
+        "callable_results": results,
+        "strict_ready": len(proven) == len(targets),
+        "evidence_kind": "generated_orchestration_static_predicate_proof",
+        "capture_absence_used_as_proof": False,
+    }
+
+
 def main() -> int:
     args = _parse_args()
     try:
-        report = build_report(
-            args.plan.resolve(),
-            args.orchestration_source.resolve(),
-            args.program,
-            _parse_symbols(args.symbol),
-            args.row_extent,
-        )
+        row_extents = args.row_extent or []
+        if len(row_extents) > 1:
+            report = build_multi_extent_report(
+                args.plan.resolve(),
+                args.orchestration_source.resolve(),
+                args.program,
+                _parse_symbols(args.symbol),
+                row_extents,
+            )
+        else:
+            report = build_report(
+                args.plan.resolve(),
+                args.orchestration_source.resolve(),
+                args.program,
+                _parse_symbols(args.symbol),
+                row_extents[0] if row_extents else None,
+            )
     except (OSError, ValueError, ReachabilityError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

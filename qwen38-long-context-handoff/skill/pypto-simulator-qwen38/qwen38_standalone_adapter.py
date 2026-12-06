@@ -1593,6 +1593,18 @@ def project_runtime_features(requested: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def normalize_sleep_features(
+    child_program: str, features: dict[str, Any]
+) -> dict[str, Any]:
+    """Use the same clone identity for profiled and live dispatch features."""
+    if child_program == "zero_state":
+        return dict(features)
+    projected = project_runtime_features(features)
+    if projected.get("shape_kind") == "homogeneous":
+        projected.pop("completes_prefill", None)
+    return projected
+
+
 def install_sleep_dispatch(
     *,
     models: dict[str, dict[int, dict[str, Any]]],
@@ -1635,7 +1647,9 @@ def install_sleep_dispatch(
     atexit.register(flush_dispatch_audit)
 
     def select_runtime_features(variants, requested):
-        return select_features(variants, project_runtime_features(requested))
+        return select_features(
+            variants, normalize_sleep_features("model_fwd", requested)
+        )
 
     for child_program, entries in models.items():
         values: list[dict[str, Any]] = []

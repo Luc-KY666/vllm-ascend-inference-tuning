@@ -438,6 +438,26 @@ class TimewarpTests(unittest.TestCase):
             finally:
                 clock.close()
 
+    def test_measurement_end_records_auditable_horizon(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            trace = root / "trace.jsonl"
+            clock = self.clock_module.SharedClock(root / "clock", create=True)
+            try:
+                keeper = self.clock_module.TimeKeeper(clock, trace)
+                begin = keeper.begin_measurement()
+                end = keeper.end_measurement()
+                self.assertGreaterEqual(end, begin)
+                events = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertEqual(
+                    [event["event"] for event in events],
+                    ["timekeeper_start", "measurement_begin", "measurement_end"],
+                )
+                self.assertGreaterEqual(events[-1]["wall_ns"], events[-2]["wall_ns"])
+                self.assertGreaterEqual(events[-1]["virtual_ns"], events[-2]["virtual_ns"])
+            finally:
+                clock.close()
+
     def test_shared_clock_advances_only_at_step_delivery(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             clock = self.clock_module.SharedClock(Path(temporary) / "clock", create=True)

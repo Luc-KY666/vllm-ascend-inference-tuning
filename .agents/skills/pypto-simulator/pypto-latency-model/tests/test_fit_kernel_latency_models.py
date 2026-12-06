@@ -193,6 +193,55 @@ class FitKernelLatencyModelsTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 2)
         self.assertIn("invalid invalidation marker", completed.stderr)
 
+    def test_unrelated_valid_kernel_cell_marker_is_audited_but_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / "INVALIDATED_KERNEL_CELLS.json"
+            marker.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "kind": "invalidated_kernel_cell",
+                        "status": "invalidated",
+                        "exclude_from_fit": True,
+                        "invalidated_kernel_shape_keys": ["legacy-key"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = root / "profile.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "kind": "pypto_kernel_profile",
+                        "performance_contract": "duration_by_kernel_name_and_ordered_input_shapes",
+                        "source": {"workload_id": "workload-a"},
+                        "kernel_samples": [sample([16, 5120], 8.0, "workload-a")],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [
+                    "python3",
+                    str(FIT),
+                    "--manifest",
+                    str(manifest),
+                    "--min-samples",
+                    "1",
+                    "--min-workloads",
+                    "1",
+                    "--output",
+                    str(root / "model"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_block_configuration_is_audited_but_not_a_duration_input(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             manifest = root / "profile.json"
