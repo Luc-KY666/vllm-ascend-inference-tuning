@@ -164,6 +164,7 @@ class _DeviceLeaseMonitor:
         self.errors: list[str] = []
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="pypto-device-lease", daemon=True)
+        self._started = False
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -179,9 +180,10 @@ class _DeviceLeaseMonitor:
     def start(self) -> None:
         if self.devices:
             self._thread.start()
+            self._started = True
 
     def stop(self) -> dict[str, Any]:
-        if self.devices:
+        if self.devices and self._started:
             self._stop.set()
             self._thread.join(timeout=max(30.0, self.interval * 2))
             if self._thread.is_alive():
@@ -774,9 +776,9 @@ def main() -> int:
                 env=child_env,
                 start_new_session=True,
             )
-            lease_monitor.start()
             try:
                 health = _wait_ready(args.base_url.rstrip("/"), process, args.startup_timeout)
+                lease_monitor.start()
                 warmup_responses, warmup_execution = _run_payloads(
                     args.base_url.rstrip("/"),
                     warmup_requests,

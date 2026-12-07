@@ -45,6 +45,9 @@ _VMEM_PENDING = 1
 _VMEM_CONSUMED = 2
 _VMEM_FAILED = 3
 _VMEM_RECORD = struct.Struct("<QQQQQQQqqq32s")
+_CAUSAL_METADATA_MAGIC = 0x50595457
+_CAUSAL_METADATA_FIRST_SLOT = 28
+_CAUSAL_METADATA_SLOT_COUNT = 4
 
 
 class NativeDelayHookError(RuntimeError):
@@ -784,6 +787,52 @@ def _scalar_delay_source(default_ticks: int, pre_wait: str = "") -> str:
 """
 
 
+def _causal_program_identity(program: str, chip_rank: int | None) -> int:
+    program_hash = int(hashlib.sha256(program.encode("ascii")).hexdigest()[:6], 16)
+    if chip_rank is None:
+        rank = 0xFF
+    else:
+        rank = int(chip_rank)
+        if rank < 0 or rank > 0xFE:
+            raise NativeDelayHookError(f"invalid causal metadata rank {rank} for {program}")
+    return (rank << 24) | program_hash
+
+
+def _stamp_causal_duration(
+    callable_obj: Any,
+    *,
+    program: str,
+    chip_rank: int | None,
+    func_id: int,
+    duration_us: float,
+) -> None:
+    """Store exact modeled ticks in unused CoreCallable signature slots.
+
+    The runtime reads these slots only when the magic and checksum match. The
+    live signature count is unchanged, so this metadata does not alter the
+    callable wire ABI or argument materialization.
+    """
+    sig_count = int(callable_obj.sig_count)
+    if sig_count > _CAUSAL_METADATA_FIRST_SLOT:
+        raise NativeDelayHookError(
+            f"callable {func_id} uses {sig_count} signature slots; causal metadata needs "
+            f"slots {_CAUSAL_METADATA_FIRST_SLOT}..31"
+        )
+    ticks = max(0, round(float(duration_us) * _SYS_CNT_TICKS_PER_US))
+    if ticks > 0xFFFFFFFF:
+        raise NativeDelayHookError(
+            f"callable {program}:{func_id} duration exceeds 32-bit causal tick range"
+        )
+    identity = _causal_program_identity(program, chip_rank)
+    checksum = _CAUSAL_METADATA_MAGIC ^ ticks ^ identity ^ (int(func_id) & 0xFFFFFFFF)
+    metadata = struct.pack("<IIII", _CAUSAL_METADATA_MAGIC, ticks, identity, checksum)
+    ctypes.memmove(
+        int(callable_obj.buffer_ptr()) + _CAUSAL_METADATA_FIRST_SLOT * 4,
+        metadata,
+        len(metadata),
+    )
+
+
 def _stub_source(
     entry: dict[str, Any], *, zero_duration: bool, core_type: str = "aiv"
 ) -> str:
@@ -1078,7 +1127,9 @@ def install() -> None:
         pto_isa_root = ensure_pto_isa_root()
 
         def compile_child(
-            index: int, entry_override: dict[str, Any] | None = None
+            index: int,
+            entry_override: dict[str, Any] | None = None,
+            chip_rank: int | None = None,
         ) -> tuple[int, Any, dict[str, Any]]:
             func_id = child_ids[index]
             child = callable_obj.child(index)
@@ -1100,6 +1151,13 @@ def install() -> None:
                     f"compiled replacement is empty for {program}:{func_id}"
                 )
             replacement = CoreCallable.build(signature=signature, binary=binary)
+            _stamp_causal_duration(
+                replacement,
+                program=program,
+                chip_rank=chip_rank,
+                func_id=func_id,
+                duration_us=float(entry["duration_us"]),
+            )
             audit = {
                 "func_id": func_id,
                 "core_type": core_type,
@@ -1163,7 +1221,7 @@ def install() -> None:
                     rank_compiled = list(
                         executor.map(
                             lambda index, rank=rank: compile_child(
-                                index, rank_entry(child_ids[index], rank)
+                                index, rank_entry(child_ids[index], rank), rank
                             ),
                             modeled_indices,
                         )
@@ -1241,7 +1299,7 @@ def install() -> None:
                         rank_variant_compiled = list(
                             executor.map(
                                 lambda index, rank=rank: compile_child(
-                                    index, variant_entry(child_ids[index], rank)
+                                    index, variant_entry(child_ids[index], rank), rank
                                 ),
                                 variant_indices,
                             )

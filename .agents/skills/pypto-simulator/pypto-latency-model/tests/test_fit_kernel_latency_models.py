@@ -21,9 +21,10 @@ def sample(
     workload: str,
     block_num: int = 2,
     latency_context: dict | None = None,
+    kernel_name: str = "rms_norm",
 ) -> dict:
     signature = {
-        "kernel_name": "rms_norm",
+        "kernel_name": kernel_name,
         "ordered_input_shapes": [shape, [5120]],
     }
     key = hashlib.sha256(canonical(signature).encode("utf-8")).hexdigest()[:24]
@@ -42,6 +43,51 @@ def sample(
 
 
 class FitKernelLatencyModelsTests(unittest.TestCase):
+    def test_explicit_kernel_exclusion_is_audited(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifests = []
+            for index in range(3):
+                workload = f"workload-{index}"
+                path = root / f"profile-{index}.json"
+                path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "kind": "pypto_kernel_profile",
+                            "performance_contract": "duration_by_kernel_name_and_ordered_input_shapes",
+                            "source": {"workload_id": workload},
+                            "kernel_samples": [
+                                sample([16, 5120], 10.0, workload),
+                                sample(
+                                    [2, 1], 100.0 + index, workload, kernel_name="tp_wait"
+                                ),
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                manifests.append(path)
+            output = root / "model"
+            command = ["python3", str(FIT)]
+            for path in manifests:
+                command.extend(("--manifest", str(path)))
+            command.extend(
+                ("--exclude-kernel-name", "tp_wait", "--output", str(output))
+            )
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            model = json.loads((output / "kernel_model_manifest.json").read_text())
+            coverage = json.loads((output / "coverage.json").read_text())
+
+        self.assertEqual(model["excluded_kernel_names"], ["tp_wait"])
+        self.assertEqual(model["excluded_sample_counts"], {"tp_wait": 3})
+        self.assertEqual(coverage["excluded_kernel_names"], ["tp_wait"])
+        self.assertEqual(
+            {group["signature"]["kernel_name"] for group in model["groups"]},
+            {"rms_norm"},
+        )
+
     def test_aggregates_callers_by_kernel_and_ordered_shapes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

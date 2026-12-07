@@ -953,6 +953,27 @@ def main() -> int:
             action = "preserve"
             if intercept and preserve_control_task:
                 prediction_kind = "native_control_primitive"
+                if kernel_shape_mode:
+                    prediction, resolved_kind, task_kernel_keys = _kernel_task_prediction(
+                        task,
+                        groups,
+                        _select_estimator(
+                            program,
+                            task.get("features", {}),
+                            feature_overrides,
+                            duration_overrides,
+                            args.duration_estimator,
+                        ),
+                        kernel_estimator_overrides,
+                        model,
+                        adapter,
+                    )
+                    if prediction is None:
+                        missing.append(f"{task_ref}:{resolved_kind}")
+                    else:
+                        prediction_kind = (
+                            f"native_control_primitive_{resolved_kind}"
+                        )
             elif intercept and kernel_shape_mode:
                 prediction, prediction_kind, task_kernel_keys = _kernel_task_prediction(
                     task,

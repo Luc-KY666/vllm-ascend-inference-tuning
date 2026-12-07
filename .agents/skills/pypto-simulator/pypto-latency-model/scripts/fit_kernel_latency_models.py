@@ -30,6 +30,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--temperature-risk-threshold-c", type=float, default=2.0)
     parser.add_argument("--allow-incomplete", action="store_true")
     parser.add_argument(
+        "--exclude-kernel-name",
+        action="append",
+        default=[],
+        help="exclude a protocol/wait kernel from fitting and record the exclusion",
+    )
+    parser.add_argument(
         "--enable-collinear-shape-interpolation",
         action="store_true",
         help=(
@@ -180,6 +186,11 @@ def main() -> int:
     subslots: dict[str, set[str]] = defaultdict(set)
     source_manifests: list[str] = []
     environments: list[dict[str, Any]] = []
+    excluded_kernel_names = {str(value) for value in args.exclude_kernel_name}
+    if any(not name for name in excluded_kernel_names):
+        print("error: excluded kernel names must be non-empty", file=sys.stderr)
+        return 2
+    excluded_sample_counts: dict[str, int] = defaultdict(int)
 
     try:
         for path in args.manifest:
@@ -211,6 +222,13 @@ def main() -> int:
                 key = _signature_key(signature)
                 if str(item.get("kernel_shape_key", "")) != key:
                     raise ContractError(f"kernel sample key does not match signature: {key}")
+                values = [float(value) for value in item.get("duration_samples_us", [])]
+                if any(not math.isfinite(value) or value < 0 for value in values):
+                    raise ContractError(f"invalid duration sample for kernel key {key}")
+                kernel_name = str(signature["kernel_name"])
+                if kernel_name in excluded_kernel_names:
+                    excluded_sample_counts[kernel_name] += len(values)
+                    continue
                 if key in groups and groups[key] != signature:
                     raise ContractError(f"kernel shape key collision: {key}")
                 groups[key] = signature
@@ -228,9 +246,6 @@ def main() -> int:
                     )
                 context_key = "" if context is None else canonical_json(context)
                 contexts[key][context_key] = context
-                values = [float(value) for value in item.get("duration_samples_us", [])]
-                if any(not math.isfinite(value) or value < 0 for value in values):
-                    raise ContractError(f"invalid duration sample for kernel key {key}")
                 samples[(key, context_key)].extend(values)
                 workload = str(item.get("workload_id") or source_workload).strip()
                 if values and workload:
@@ -381,6 +396,8 @@ def main() -> int:
         "max_temperature_span_c": args.max_temperature_span_c,
         "environment_audit": audit,
         "source_manifests": source_manifests,
+        "excluded_kernel_names": sorted(excluded_kernel_names),
+        "excluded_sample_counts": dict(sorted(excluded_sample_counts.items())),
         "kernel_shape_count": len(output_groups),
         "conditioned_point_count": conditioned_point_count,
         "required_latency_context_kernels": required_latency_context_kernels,
@@ -403,6 +420,8 @@ def main() -> int:
         args.output / "coverage.json",
         {
             "schema_version": 1,
+            "excluded_kernel_names": sorted(excluded_kernel_names),
+            "excluded_sample_counts": dict(sorted(excluded_sample_counts.items())),
             "kernel_shape_count": len(output_groups),
             "conditioned_point_count": conditioned_point_count,
             "required_latency_context_kernels": required_latency_context_kernels,

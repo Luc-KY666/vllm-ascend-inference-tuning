@@ -41,12 +41,29 @@ def parse_args() -> argparse.Namespace:
         default=1.5,
         help="reject a first graph sample as warmup when it exceeds the remaining median by this ratio",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--native-kernel-delay",
+        action="store_true",
+        help=(
+            "diagnostic-only: execute modeled kernel delays in real time instead of "
+            "advancing the causal virtual clock"
+        ),
+    )
+    mode.add_argument(
         "--diagnostic-analytical-graph",
         action="store_true",
         help=(
-            "diagnostic-only: replace causal kernel delays with zero-duration stubs "
-            "and an analytical graph deadline; never acceptance eligible"
+            "diagnostic-only: permit graph/step wall timing to override the task-DAG "
+            "frontier; never acceptance eligible"
+        ),
+    )
+    mode.add_argument(
+        "--tp-task-causal-replay",
+        action="store_true",
+        help=(
+            "pair TP2 rank DAGs, treat tp_wait as a zero-duration virtual rendezvous, "
+            "and model tp_reuse with its uncontended median service"
         ),
     )
     parser.add_argument("--output", type=Path, required=True)
@@ -209,6 +226,202 @@ def _duration_model_for_task(
     return model
 
 
+def _tp_reuse_service_inventory(
+    plan: dict[str, Any],
+) -> dict[tuple[str, str, tuple[tuple[str, Any], ...], int | None], float]:
+    source_raw = str(plan.get("source_model_manifest", ""))
+    if not source_raw:
+        raise ValueError("TP task causal replay requires source_model_manifest")
+    source = json.loads(Path(source_raw).read_text(encoding="utf-8"))
+    groups = {
+        str(group["kernel_shape_key"]): group
+        for group in source.get("groups", [])
+    }
+    result: dict[tuple[str, str, tuple[tuple[str, Any], ...], int | None], float] = {}
+    for task in plan.get("tasks", []):
+        if str(task.get("task_name")) not in {"tp_reuse", "tp_reuse_0"}:
+            continue
+        shape_keys = [str(value) for value in task.get("kernel_shape_keys", [])]
+        if len(shape_keys) != 1 or shape_keys[0] not in groups:
+            raise ValueError(
+                f"TP reuse task has no unique source model: {task.get('program')}:{task.get('task_id')}"
+            )
+        group = groups[shape_keys[0]]
+        points = list(group.get("duration_conditioning", {}).get("points", []))
+        source_points = [str(value) for value in task.get("prediction_source_points", [])]
+        if points:
+            if len(source_points) == 1 and source_points[0]:
+                requested_context = json.loads(source_points[0])
+            else:
+                features = dict(task.get("features", {}))
+                signature = features.get("slot_signature")
+                if not isinstance(signature, list) or not signature:
+                    raise ValueError(
+                        "conditioned TP reuse task lacks exact slot_signature: "
+                        f"{task.get('program')}:{task.get('task_id')}:rank{task.get('chip_rank')}"
+                    )
+                rows = []
+                for index, row in enumerate(signature):
+                    if not isinstance(row, dict) or int(row.get("slot_index", -1)) != index:
+                        raise ValueError("conditioned TP reuse has unordered slot_signature")
+                    rows.append([int(row["token_count"]), int(row["position"])])
+                requested_context = {
+                    "phase": str(features.get("phase", "")),
+                    "slot_token_positions": rows,
+                }
+            matches = [
+                point
+                for point in points
+                if point.get("latency_context") == requested_context
+            ]
+            if len(matches) != 1:
+                raise ValueError("conditioned TP reuse source point is ambiguous")
+            service = float(matches[0]["median_duration_us"])
+        else:
+            if source_points not in ([], [""]):
+                raise ValueError("unconditioned TP reuse task has an unexpected source point")
+            service = float(group["median_duration_us"])
+        if not math.isfinite(service) or service < 0:
+            raise ValueError("TP reuse service median is invalid")
+        program = str(task.get("program", "default"))
+        task_id = str(task.get("task_id"))
+        feature_key = _dispatch_feature_key(dict(task.get("features", {})))
+        raw_rank = task.get("chip_rank")
+        rank = int(raw_rank) if raw_rank is not None else None
+        key = (program, task_id, feature_key, rank)
+        previous = result.setdefault(key, service)
+        if previous != service:
+            raise ValueError(f"conflicting TP reuse service for {key}")
+    return result
+
+
+def _select_ranked_graph_variants(
+    plan: dict[str, Any], preferred_roles: list[str] | None = None
+) -> dict[
+    str,
+    list[tuple[tuple[tuple[str, Any], ...], dict[int, list[dict[str, Any]]]]],
+]:
+    preferred = [
+        str(value)
+        for value in (
+            preferred_roles
+            if preferred_roles
+            else (plan.get("preferred_capture_roles") or [])
+        )
+    ]
+    predictions: dict[
+        tuple[str, str, tuple[tuple[str, Any], ...], int | None],
+        tuple[float | None, dict[str, float]],
+    ] = {}
+    for task in plan.get("tasks", []):
+        raw_rank = task.get("chip_rank")
+        key = (
+            str(task.get("program", "default")),
+            str(task.get("task_id")),
+            _dispatch_feature_key(dict(task.get("features", {}))),
+            int(raw_rank) if raw_rank is not None else None,
+        )
+        value = (
+            None
+            if task.get("predicted_duration_us") is None
+            else float(task["predicted_duration_us"]),
+            {
+                str(slot): float(duration)
+                for slot, duration in task.get("predicted_subslot_durations_us", {}).items()
+            },
+        )
+        previous = predictions.setdefault(key, value)
+        if previous != value:
+            raise ValueError(f"conflicting analytical task prediction for {key}")
+    reuse_services = _tp_reuse_service_inventory(plan)
+    candidates: dict[
+        tuple[str, tuple[tuple[str, Any], ...]],
+        list[tuple[str, int, list[dict[str, Any]]]],
+    ] = defaultdict(list)
+    for raw_path in plan.get("source_profile_manifests", []):
+        manifest = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+        profile_rank = manifest.get("source", {}).get("chip_rank")
+        grouped: dict[
+            tuple[str, str, tuple[tuple[str, Any], ...], int], list[dict[str, Any]]
+        ] = defaultdict(list)
+        for raw_task in manifest.get("tasks", []):
+            task = dict(raw_task)
+            program = str(task.get("program", "default"))
+            raw_rank = task.get("metadata", {}).get("chip_rank", profile_rank)
+            if raw_rank is None or int(raw_rank) not in (0, 1):
+                raise ValueError(f"TP task causal replay has invalid rank: {raw_rank}")
+            rank = int(raw_rank)
+            feature_key = _graph_feature_key(task)
+            prediction_key = (program, str(task.get("task_id")), feature_key, rank)
+            prediction = predictions.get(prediction_key)
+            if prediction is not None:
+                task["predicted_duration_us"] = prediction[0]
+                task["predicted_subslot_durations_us"] = prediction[1]
+            if str(task.get("task_name")) in {"tp_reuse", "tp_reuse_0"}:
+                if prediction_key not in reuse_services:
+                    raise ValueError(f"missing TP reuse service for {prediction_key}")
+                task["_tp_reuse_service_us"] = reuse_services[prediction_key]
+            role = str(task.get("features", {}).get("capture_role", ""))
+            grouped[(program, role, feature_key, rank)].append(task)
+        for (program, role, feature_key, rank), tasks in grouped.items():
+            candidates[(program, feature_key)].append((role, rank, tasks))
+
+    selected: dict[
+        str,
+        list[tuple[tuple[tuple[str, Any], ...], dict[int, list[dict[str, Any]]]]],
+    ] = defaultdict(list)
+    for (program, feature_key), values in sorted(candidates.items()):
+        roles_by_rank = {
+            rank: {role for role, candidate_rank, _ in values if candidate_rank == rank}
+            for rank in (0, 1)
+        }
+        common_roles = roles_by_rank[0] & roles_by_rank[1]
+        role = next((value for value in preferred if value in common_roles), None)
+        if role is None and len(common_roles) == 1:
+            role = next(iter(common_roles))
+        if role is None:
+            raise ValueError(
+                f"cannot select paired TP capture role for {program} feature={dict(feature_key)}: "
+                f"roles={sorted(common_roles)}"
+            )
+        ranked: dict[int, list[dict[str, Any]]] = {}
+        signatures = []
+        for rank in (0, 1):
+            rank_candidates = [
+                tasks
+                for candidate_role, candidate_rank, tasks in values
+                if candidate_role == role and candidate_rank == rank
+            ]
+            if not rank_candidates:
+                raise ValueError(f"missing rank {rank} graph for {program} feature={dict(feature_key)}")
+            signature = _graph_signature(rank_candidates[0])
+            if any(_graph_signature(tasks) != signature for tasks in rank_candidates[1:]):
+                raise ValueError(
+                    f"independent rank {rank} captures have different DAGs for "
+                    f"{program} feature={dict(feature_key)}"
+                )
+            ranked[rank] = rank_candidates[0]
+            signatures.append(signature)
+        if signatures[0] != signatures[1]:
+            raise ValueError(
+                f"TP ranks have different DAGs for {program} feature={dict(feature_key)}"
+            )
+        selected[program].append((feature_key, ranked))
+    return dict(selected)
+
+
+def _duration_model_for_rank(
+    model: dict[str, Any], task_features: dict[str, Any], rank: int
+) -> dict[str, Any]:
+    rank_variants = [
+        variant
+        for variant in model.get("rank_variants", [])
+        if int(variant.get("chip_rank", -1)) == rank
+    ]
+    selected = rank_variants[0] if len(rank_variants) == 1 else model
+    return _duration_model_for_task(selected, task_features)
+
+
 def _graph_feature_key(task: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
     return _dispatch_feature_key(dict(task.get("features", {})))
 
@@ -224,6 +437,35 @@ def _select_graph_variants(
             else (plan.get("preferred_capture_roles") or [])
         )
     ]
+    analytical_predictions: dict[
+        tuple[str, str, tuple[tuple[str, Any], ...], int | None],
+        tuple[float | None, dict[str, float]],
+    ] = {}
+    for task in plan.get("tasks", []):
+        program = str(task.get("program", "default"))
+        task_id = str(task.get("task_id"))
+        feature_key = _dispatch_feature_key(dict(task.get("features", {})))
+        raw_rank = task.get("chip_rank")
+        rank = int(raw_rank) if raw_rank is not None else None
+        predicted = task.get("predicted_duration_us")
+        subslots = {
+            str(slot): float(duration)
+            for slot, duration in task.get(
+                "predicted_subslot_durations_us", {}
+            ).items()
+        }
+        key = (program, task_id, feature_key, rank)
+        value = (
+            None if predicted is None else float(predicted),
+            subslots,
+        )
+        previous = analytical_predictions.setdefault(key, value)
+        if previous != value:
+            raise ValueError(
+                f"conflicting analytical task prediction for {program}:{task_id} "
+                f"features={dict(feature_key)} rank={rank}"
+            )
+
     by_program_key: dict[
         tuple[str, tuple[tuple[str, Any], ...]], list[tuple[str, list[dict[str, Any]]]]
     ] = defaultdict(list)
@@ -232,8 +474,23 @@ def _select_graph_variants(
         grouped: dict[
             tuple[str, str, tuple[tuple[str, Any], ...]], list[dict[str, Any]]
         ] = defaultdict(list)
-        for task in manifest.get("tasks", []):
+        profile_rank = manifest.get("source", {}).get("chip_rank")
+        for raw_task in manifest.get("tasks", []):
+            task = dict(raw_task)
             program = str(task.get("program", "default"))
+            raw_rank = task.get("metadata", {}).get("chip_rank", profile_rank)
+            rank = int(raw_rank) if raw_rank is not None else None
+            prediction = analytical_predictions.get(
+                (
+                    program,
+                    str(task.get("task_id")),
+                    _dispatch_feature_key(dict(task.get("features", {}))),
+                    rank,
+                )
+            )
+            if prediction is not None:
+                task["predicted_duration_us"] = prediction[0]
+                task["predicted_subslot_durations_us"] = prediction[1]
             role = str(task.get("features", {}).get("capture_role", ""))
             grouped[(program, role, _graph_feature_key(task))].append(task)
         for (program, role, key), tasks in grouped.items():
@@ -305,6 +562,7 @@ def _schedule_graph(
     models: dict[tuple[str, int], dict[str, Any]],
     clusters: int,
     preserved_children: set[tuple[str, int]] | None = None,
+    model_preserved_children: bool = False,
 ) -> dict[str, Any]:
     if clusters <= 0:
         raise ValueError("aic-clusters must be positive")
@@ -345,13 +603,25 @@ def _schedule_graph(
         active = [
             (slot, func_id)
             for slot, func_id in zip(SLOTS, kernel_ids)
-            if func_id >= 0 and (program, func_id) not in preserved
+            if func_id >= 0
+            and (model_preserved_children or (program, func_id) not in preserved)
         ]
         if not active:
             task_finish = dependency_ready
         else:
             vectors = {}
             for slot, func_id in active:
+                if (program, func_id) in preserved:
+                    predicted = task.get("predicted_subslot_durations_us", {}).get(
+                        slot, task.get("predicted_duration_us")
+                    )
+                    if predicted is None:
+                        raise ValueError(
+                            f"no analytical duration for preserved control "
+                            f"{program}:{task_id}:{slot}/func_id={func_id}"
+                        )
+                    vectors[slot] = [float(predicted)] * block_num
+                    continue
                 model = models.get((program, func_id))
                 if model is None:
                     raise ValueError(
@@ -426,6 +696,210 @@ def _schedule_graph(
         "modeled_block_count": modeled_blocks,
         "aic_clusters": clusters,
         "scheduler": "deterministic_task_dag_resource_list_v1",
+    }
+
+
+def _schedule_tp_task_pair_graph(
+    program: str,
+    ranked_tasks: dict[int, list[dict[str, Any]]],
+    models: dict[tuple[str, int], dict[str, Any]],
+    clusters: int,
+    preserved_children: set[tuple[str, int]],
+) -> dict[str, Any]:
+    if set(ranked_tasks) != {0, 1} or clusters <= 0:
+        raise ValueError("TP task replay requires two ranks and positive cluster count")
+    task_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    dependencies: dict[tuple[int, str], set[tuple[int, str]]] = {}
+    for rank, tasks in ranked_tasks.items():
+        local_ids = {str(task["task_id"]) for task in tasks}
+        if len(local_ids) != len(tasks):
+            raise ValueError(f"duplicate task id in {program}:rank{rank}")
+        for task in tasks:
+            task_id = str(task["task_id"])
+            key = (rank, task_id)
+            task_by_key[key] = task
+            local_dependencies = {str(value) for value in task.get("dependencies", [])}
+            missing = local_dependencies - local_ids
+            if missing:
+                raise ValueError(
+                    f"{program}:rank{rank}:{task_id} has missing local dependencies {sorted(missing)[:4]}"
+                )
+            dependencies[key] = {(rank, value) for value in local_dependencies}
+
+    def occurrences(rank: int, name: str) -> list[tuple[int, str]]:
+        return sorted(
+            [
+                key
+                for key, task in task_by_key.items()
+                if key[0] == rank and str(task.get("task_name")) == name
+            ],
+            key=lambda key: _task_sort_key(key[1]),
+        )
+
+    tp_wait_pairs = 0
+    tp_reuse_pairs = 0
+    for suffix in ("", "_0"):
+        ready = {rank: occurrences(rank, f"tp_ready{suffix}") for rank in (0, 1)}
+        wait = {rank: occurrences(rank, f"tp_wait{suffix}") for rank in (0, 1)}
+        if not (len(ready[0]) == len(ready[1]) == len(wait[0]) == len(wait[1])):
+            raise ValueError(f"unpaired TP wait protocol in {program}:{suffix or 'primary'}")
+        for index in range(len(wait[0])):
+            dependencies[wait[0][index]].add(ready[1][index])
+            dependencies[wait[1][index]].add(ready[0][index])
+        tp_wait_pairs += len(wait[0])
+
+        reuse = {rank: occurrences(rank, f"tp_reuse{suffix}") for rank in (0, 1)}
+        release = {rank: occurrences(rank, f"tp_release{suffix}") for rank in (0, 1)}
+        if not (len(reuse[0]) == len(reuse[1]) == len(release[0]) == len(release[1])):
+            raise ValueError(f"unpaired TP reuse protocol in {program}:{suffix or 'primary'}")
+        for index in range(1, len(reuse[0])):
+            previous = index - 1
+            for rank in (0, 1):
+                dependencies[reuse[rank][index]].update(
+                    {release[0][previous], release[1][previous]}
+                )
+        tp_reuse_pairs += len(reuse[0])
+
+    consumers: dict[tuple[int, str], list[tuple[int, str]]] = defaultdict(list)
+    pending = {key: len(values) for key, values in dependencies.items()}
+    for consumer, producers in dependencies.items():
+        for producer in producers:
+            consumers[producer].append(consumer)
+    ready_queue: list[tuple[float, int, tuple[int, str]]] = []
+    for key, count in pending.items():
+        if count == 0:
+            heapq.heappush(ready_queue, (0.0, key[0], key))
+
+    aic_available = {rank: [0.0] * clusters for rank in (0, 1)}
+    aiv_available = {rank: [0.0] * (2 * clusters) for rank in (0, 1)}
+    finishes: dict[tuple[int, str], float] = {}
+    modeled_tasks = 0
+    modeled_blocks = 0
+    while ready_queue:
+        dependency_ready, _, key = heapq.heappop(ready_queue)
+        rank, task_id = key
+        task = task_by_key[key]
+        task_name = str(task.get("task_name", ""))
+        block_num = int(task.get("block_num", 1))
+        if block_num <= 0:
+            raise ValueError(f"{program}:rank{rank}:{task_id} has invalid block_num")
+        kernel_ids = [int(value) for value in task.get("kernel_ids", [-1, -1, -1])]
+        active = [
+            (slot, func_id)
+            for slot, func_id in zip(SLOTS, kernel_ids)
+            if func_id >= 0
+        ]
+        if task_name in {"tp_wait", "tp_wait_0"}:
+            task_finish = dependency_ready
+        elif not active:
+            task_finish = dependency_ready
+        else:
+            vectors: dict[str, list[float]] = {}
+            for slot, func_id in active:
+                if task_name in {"tp_reuse", "tp_reuse_0"}:
+                    if "_tp_reuse_service_us" not in task:
+                        raise ValueError(f"missing TP reuse service for {program}:rank{rank}:{task_id}")
+                    vectors[slot] = [float(task["_tp_reuse_service_us"])] * block_num
+                elif (program, func_id) in preserved_children:
+                    predicted = task.get("predicted_subslot_durations_us", {}).get(
+                        slot, task.get("predicted_duration_us")
+                    )
+                    if predicted is None:
+                        raise ValueError(
+                            f"no preserved task duration for {program}:rank{rank}:{task_id}:{slot}"
+                        )
+                    vectors[slot] = [float(predicted)] * block_num
+                else:
+                    model = models.get((program, func_id))
+                    if model is None:
+                        raise ValueError(
+                            f"no runtime model for {program}:rank{rank}:{task_id}:{slot}"
+                        )
+                    selected_model = _duration_model_for_rank(
+                        model, dict(task.get("features", {})), rank
+                    )
+                    vectors[slot] = _duration_vector(
+                        selected_model, slot, block_num, program, task_id
+                    )
+            block_finishes = []
+            slots = set(vectors)
+            for block_index in range(block_num):
+                if slots == {"AIC"}:
+                    core = min(
+                        range(clusters), key=lambda index: (aic_available[rank][index], index)
+                    )
+                    start = max(dependency_ready, aic_available[rank][core])
+                    finish = start + vectors["AIC"][block_index]
+                    aic_available[rank][core] = finish
+                elif slots <= {"AIV0", "AIV1"} and len(slots) == 1:
+                    core = min(
+                        range(2 * clusters),
+                        key=lambda index: (aiv_available[rank][index], index),
+                    )
+                    slot = next(iter(slots))
+                    start = max(dependency_ready, aiv_available[rank][core])
+                    finish = start + vectors[slot][block_index]
+                    aiv_available[rank][core] = finish
+                else:
+                    cluster = min(
+                        range(clusters),
+                        key=lambda index: (
+                            max(
+                                aic_available[rank][index] if "AIC" in slots else 0.0,
+                                aiv_available[rank][2 * index] if "AIV0" in slots else 0.0,
+                                aiv_available[rank][2 * index + 1] if "AIV1" in slots else 0.0,
+                            ),
+                            index,
+                        ),
+                    )
+                    start = max(
+                        dependency_ready,
+                        aic_available[rank][cluster] if "AIC" in slots else 0.0,
+                        aiv_available[rank][2 * cluster] if "AIV0" in slots else 0.0,
+                        aiv_available[rank][2 * cluster + 1] if "AIV1" in slots else 0.0,
+                    )
+                    lane_finishes = []
+                    if "AIC" in slots:
+                        aic_available[rank][cluster] = start + vectors["AIC"][block_index]
+                        lane_finishes.append(aic_available[rank][cluster])
+                    if "AIV0" in slots:
+                        aiv_available[rank][2 * cluster] = start + vectors["AIV0"][block_index]
+                        lane_finishes.append(aiv_available[rank][2 * cluster])
+                    if "AIV1" in slots:
+                        aiv_available[rank][2 * cluster + 1] = start + vectors["AIV1"][block_index]
+                        lane_finishes.append(aiv_available[rank][2 * cluster + 1])
+                    finish = max(lane_finishes)
+                block_finishes.append(finish)
+            task_finish = max(block_finishes)
+            modeled_tasks += 1
+            modeled_blocks += block_num * len(active)
+        finishes[key] = task_finish
+        for consumer in consumers[key]:
+            pending[consumer] -= 1
+            if pending[consumer] == 0:
+                consumer_ready = max(finishes[value] for value in dependencies[consumer])
+                heapq.heappush(ready_queue, (consumer_ready, consumer[0], consumer))
+    if len(finishes) != len(task_by_key):
+        blocked = sorted(set(task_by_key) - set(finishes))
+        raise ValueError(f"cycle or unresolved paired TP graph in {program}: {blocked[:8]}")
+    rank_horizons = {
+        rank: max(value for key, value in finishes.items() if key[0] == rank)
+        for rank in (0, 1)
+    }
+    return {
+        "program": program,
+        "duration_us": max(rank_horizons.values()),
+        "rank_horizon_us": {str(rank): value for rank, value in rank_horizons.items()},
+        "task_count": len(task_by_key),
+        "modeled_task_count": modeled_tasks,
+        "modeled_block_count": modeled_blocks,
+        "tp_wait_rendezvous_count": tp_wait_pairs,
+        "tp_reuse_gate_count": tp_reuse_pairs,
+        "tp_protocol_virtualized": tp_wait_pairs > 0 and tp_reuse_pairs > 0,
+        "tp_wait_duration_source": "invalidated_zero_duration_rendezvous",
+        "tp_reuse_duration_source": "source_model_uncontended_median",
+        "aic_clusters_per_rank": clusters,
+        "scheduler": "paired_tp2_task_dag_resource_list_v1",
     }
 
 
@@ -638,6 +1112,8 @@ def build_timewarp_plan(
     step_timing_path: Path | None = None,
     require_step_timing: bool = False,
     diagnostic_analytical_graph: bool = False,
+    native_kernel_delay: bool = False,
+    tp_task_causal_replay: bool = False,
 ) -> dict[str, Any]:
     if plan.get("schema_version") != 1:
         raise ValueError("sleep plan must use schema_version 1")
@@ -658,6 +1134,10 @@ def build_timewarp_plan(
             "graph/step wall timing cannot drive a causal timewarp plan; "
             "native timing is validation evidence only"
         )
+    if native_kernel_delay and timing_override_requested:
+        raise ValueError("native kernel-delay diagnostics cannot use timing overrides")
+    if tp_task_causal_replay and timing_override_requested:
+        raise ValueError("TP task causal replay cannot use timing overrides")
     models = {
         (str(model["program"]), int(model["func_id"])): model
         for model in plan.get("kernel_models", [])
@@ -670,21 +1150,47 @@ def build_timewarp_plan(
     }
     result = dict(plan)
     result["execution_mode"] = "timewarp"
-    graph_variants = _select_graph_variants(plan, preferred_roles)
     graph_models = []
-    for program, variants in sorted(graph_variants.items()):
-        for feature_key, tasks in variants:
-            model = _schedule_graph(
-                program, tasks, models, clusters, preserved_children
-            )
-            model["features"] = dict(feature_key)
-            model["capture_roles"] = sorted(
-                {
-                    str(task.get("features", {}).get("capture_role", ""))
-                    for task in tasks
-                }
-            )
-            graph_models.append(model)
+    if tp_task_causal_replay:
+        ranked_variants = _select_ranked_graph_variants(plan, preferred_roles)
+        for program, variants in sorted(ranked_variants.items()):
+            for feature_key, ranked_tasks in variants:
+                model = _schedule_tp_task_pair_graph(
+                    program,
+                    ranked_tasks,
+                    models,
+                    clusters,
+                    preserved_children,
+                )
+                model["features"] = dict(feature_key)
+                model["capture_roles"] = sorted(
+                    {
+                        str(task.get("features", {}).get("capture_role", ""))
+                        for tasks in ranked_tasks.values()
+                        for task in tasks
+                    }
+                )
+                graph_models.append(model)
+    else:
+        graph_variants = _select_graph_variants(plan, preferred_roles)
+        for program, variants in sorted(graph_variants.items()):
+            for feature_key, tasks in variants:
+                model = _schedule_graph(
+                    program,
+                    tasks,
+                    models,
+                    clusters,
+                    preserved_children,
+                    model_preserved_children=not native_kernel_delay,
+                )
+                model["features"] = dict(feature_key)
+                model["capture_roles"] = sorted(
+                    {
+                        str(task.get("features", {}).get("capture_role", ""))
+                        for task in tasks
+                    }
+                )
+                graph_models.append(model)
     if diagnostic_analytical_graph:
         graph_models = _apply_graph_timing_evidence(
             graph_models,
@@ -697,16 +1203,30 @@ def build_timewarp_plan(
         )
     else:
         step_models = []
+    if diagnostic_analytical_graph:
+        strategy = "diagnostic_zero_duration_analytical_graph"
+    elif native_kernel_delay:
+        strategy = "native_control_flow_causal_kernel_delay"
+    elif tp_task_causal_replay:
+        strategy = "native_control_flow_tp_task_causal_replay"
+    else:
+        strategy = "native_control_flow_causal_virtual_time"
     result["timewarp"] = {
         "clock": "CLOCK_MONOTONIC+non_decreasing_global_offset",
-        "execution_strategy": (
-            "diagnostic_zero_duration_analytical_graph"
-            if diagnostic_analytical_graph
-            else "native_control_flow_causal_kernel_delay"
-        ),
-        "acceptance_eligible": not diagnostic_analytical_graph,
+        "execution_strategy": strategy,
+        "acceptance_eligible": strategy == "native_control_flow_causal_virtual_time",
         "native_wall_timing_used": False,
+        "causal_horizon_source": (
+            "paired_tp2_task_dag_replay"
+            if tp_task_causal_replay
+            else "device_runtime_causal_completion"
+        ),
         "sleep_oracle_required": True,
+        "replacement_execution": (
+            "real_modeled_kernel_delay"
+            if native_kernel_delay
+            else "zero_device_delay_with_modeled_causal_frontier"
+        ),
         "graph_models": graph_models,
         "step_models": step_models,
     }
@@ -727,6 +1247,8 @@ def main() -> int:
             args.step_timing,
             args.require_step_timing,
             args.diagnostic_analytical_graph,
+            args.native_kernel_delay,
+            args.tp_task_causal_replay,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(

@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -30,6 +33,11 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--runtime-lib-dir", type=Path)
     parser.add_argument("--simpler-log-level", choices=("debug", "info", "timing", "warn", "error", "null"))
     parser.add_argument("--sim-aicpu-threads", type=int, default=0)
+    parser.add_argument(
+        "--expected-completed-steps",
+        type=int,
+        help="required exact measured step-delivery count for causal virtual-time acceptance",
+    )
     parser.add_argument("--timeout-s", type=float, default=120.0)
     parser.add_argument("--no-strict", action="store_true")
     parser.add_argument(
@@ -75,6 +83,8 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         parser.error("--sim-aicpu-threads must be 0 or in [2, 16]")
     if args.sim_aicpu_threads > 4 and args.runtime_lib_dir is None:
         parser.error("--sim-aicpu-threads above 4 requires --runtime-lib-dir")
+    if args.expected_completed_steps is not None and args.expected_completed_steps <= 0:
+        parser.error("--expected-completed-steps must be positive")
     return args, command
 
 
@@ -112,6 +122,39 @@ def _load_native_launcher():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _cached_virtual_memory_interposer(native_launcher, cache_root: Path) -> Path:
+    compiler = shutil.which(os.environ.get("CXX", "c++"))
+    if compiler is None:
+        raise RuntimeError("C++ compiler is required for native virtual memory")
+    version = subprocess.run(
+        [compiler, "--version"], check=True, capture_output=True, text=True, timeout=30
+    ).stdout
+    source = Path(native_launcher.VMEM_SOURCE).resolve(strict=True)
+    digest = hashlib.sha256()
+    digest.update(b"pypto-vmem-interposer-v1\0")
+    digest.update(source.read_bytes())
+    digest.update(str(Path(compiler).resolve()).encode("utf-8"))
+    digest.update(version.encode("utf-8"))
+    digest.update(b"-std=c++17\0-O2\0-fPIC\0-shared\0-ldl\0-pthread")
+    directory = cache_root.resolve() / "interposers"
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / f"libpypto_sleep_virtual_memory-{digest.hexdigest()}.so"
+    lock_path = output.with_suffix(output.suffix + ".lock")
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if not output.is_file():
+            temporary = output.with_name(f".{output.name}.{os.getpid()}.tmp")
+            try:
+                native_launcher._build_virtual_memory_interposer(temporary)
+                if not temporary.is_file() or temporary.stat().st_size == 0:
+                    raise RuntimeError("virtual-memory interposer build produced no output")
+                os.replace(temporary, output)
+            finally:
+                temporary.unlink(missing_ok=True)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    return output
 
 
 def _validate_output(path: Path | None, label: str) -> Path | None:
@@ -193,16 +236,28 @@ def main() -> int:
                 "execution_strategy", "diagnostic_zero_duration_analytical_graph"
             )
         )
-        causal_kernel_delay = strategy == "native_control_flow_causal_kernel_delay"
+        native_kernel_delay = strategy == "native_control_flow_causal_kernel_delay"
+        causal_virtual_time = strategy in {
+            "native_control_flow_causal_virtual_time",
+            "native_control_flow_tp_task_causal_replay",
+        }
         if strategy not in {
+            "native_control_flow_causal_virtual_time",
             "native_control_flow_causal_kernel_delay",
+            "native_control_flow_tp_task_causal_replay",
             "diagnostic_zero_duration_analytical_graph",
         }:
             raise ValueError(f"unsupported timewarp execution strategy: {strategy}")
-        if causal_kernel_delay and not plan_data.get("timewarp", {}).get(
+        if strategy == "native_control_flow_causal_virtual_time" and not plan_data.get(
+            "timewarp", {}
+        ).get(
             "acceptance_eligible", False
         ):
-            raise ValueError("causal timewarp plan is not acceptance eligible")
+            raise ValueError("causal virtual-time plan is not acceptance eligible")
+        if causal_virtual_time and args.expected_completed_steps is None:
+            raise ValueError(
+                "causal virtual-time acceptance requires --expected-completed-steps"
+            )
         memory_profile = args.memory_profile.resolve() if args.memory_profile else None
         if memory_profile is not None and not memory_profile.is_file():
             raise ValueError(f"memory profile does not exist: {memory_profile}")
@@ -240,10 +295,22 @@ def main() -> int:
         bootstrap = root / "bootstrap"
         bootstrap.mkdir()
         control_path = root / "virtual-memory-control.bin"
-        interposer_path = root / "libpypto_sleep_virtual_memory.so"
+        interposer_path = _cached_virtual_memory_interposer(
+            native_launcher, args.pypto_cache_dir.parent
+        )
         control_path.write_bytes(native_launcher._initial_control_record())
-        native_launcher._build_virtual_memory_interposer(interposer_path)
         audit_path = telemetry if telemetry is not None else root / "sleep-audit.jsonl"
+        causal_result_path = (
+            audit_path.parent / "causal-runtime-results.jsonl"
+            if causal_virtual_time
+            else None
+        )
+        if causal_result_path is not None and causal_result_path.exists():
+            print(
+                f"error: causal runtime result file already exists: {causal_result_path}",
+                file=sys.stderr,
+            )
+            return 2
         memory_audit_path = (
             memory_audit if memory_audit is not None else root / "memory-audit.jsonl"
         )
@@ -293,7 +360,7 @@ def main() -> int:
                     "PYPTO_SLEEP_AUDIT": str(audit_path),
                     "PYPTO_SLEEP_MEMORY_AUDIT": str(memory_audit_path),
                     "PYPTO_SLEEP_VMEM_CONTROL": str(control_path),
-                    "PYPTO_SLEEP_ZERO_DURATION": "0" if causal_kernel_delay else "1",
+                    "PYPTO_SLEEP_ZERO_DURATION": "0" if native_kernel_delay else "1",
                 }
             )
             previous_preload = env.get("LD_PRELOAD", "").strip()
@@ -302,6 +369,8 @@ def main() -> int:
                 if not previous_preload
                 else f"{interposer_path} {previous_preload}"
             )
+            if causal_result_path is not None:
+                env["PYPTO_CAUSAL_TIMEWARP_RESULTS"] = str(causal_result_path)
             if memory_profile is not None:
                 env["PYPTO_TIMEWARP_MEMORY_PROFILE"] = str(memory_profile)
             if device_preflight is not None:
@@ -320,6 +389,11 @@ def main() -> int:
             fixed_pythonpath = os.pathsep.join(
                 [str(bootstrap), str(args.pypto_serving), str(args.pypto_lib)]
             )
+            identity_pythonpath = os.pathsep.join(
+                [str(args.pypto_serving), str(args.pypto_lib)]
+                + ([previous_pythonpath] if previous_pythonpath else [])
+            )
+            env["PYPTO_CACHE_IDENTITY_PYTHONPATH"] = identity_pythonpath
             env["PYTHONPATH"] = (
                 fixed_pythonpath
                 if not previous_pythonpath
@@ -332,7 +406,7 @@ def main() -> int:
                     native_launcher._validate_audit(
                         audit_path,
                         plan_data,
-                        expected_zero_duration=not causal_kernel_delay,
+                        expected_zero_duration=not native_kernel_delay,
                     )
                     native_launcher._validate_memory_audit(
                         memory_audit_path,
@@ -360,7 +434,7 @@ def main() -> int:
                 )
             if (
                 returncode == 0
-                and not causal_kernel_delay
+                and not native_kernel_delay
                 and int(state.get("deadline_overrun_count", 0)) > 0
                 and not args.allow_deadline_overrun
             ):
@@ -370,6 +444,23 @@ def main() -> int:
                     f"total_ns={state['deadline_overrun_total_ns']}, "
                     f"max_ns={state['deadline_overrun_max_ns']}"
                 )
+            if returncode == 0 and causal_virtual_time:
+                missing_progress = {
+                    name: int(state.get(name, 0))
+                    for name in ("graph_events", "completed_steps", "jumps", "jumped_ns")
+                    if int(state.get(name, 0)) <= 0
+                }
+                if missing_progress:
+                    raise RuntimeError(
+                        "causal virtual-time run made no modeled clock progress: "
+                        f"{missing_progress}"
+                    )
+                completed_steps = int(state.get("completed_steps", 0))
+                if completed_steps != args.expected_completed_steps:
+                    raise RuntimeError(
+                        "causal virtual-time run delivered an unexpected step count: "
+                        f"expected={args.expected_completed_steps}, actual={completed_steps}"
+                    )
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
             print(f"error: {error}", file=sys.stderr)
             returncode = 3

@@ -25,7 +25,9 @@ python scripts/build_timewarp_plan.py \
   --output /path/to/timewarp_plan.json
 ```
 
-builder 从 task dependency、callable 内 kernel duration、AIC/AIV/MIX resource和跨 rank control edge 计算 deterministic causal frontier。每个 logical block使用同一 `(kernel_name, ordered_input_shapes)` scalar duration；rank只影响 placement和 control output。
+builder 从 task dependency、callable 内 kernel duration、AIC/AIV/MIX resource和跨 rank control edge 计算 deterministic causal frontier。每个 logical block使用同一 `(kernel_name, ordered_input_shapes)` scalar duration；rank只影响 placement和 control output。保留真实执行的 TP control primitive 也必须在 sleep plan 中携带 exact-context analytical duration；`preserve` 只描述 replacement runtime 行为，不表示该 task 在 virtual DAG 中是零时长。
+
+默认 strategy 是 `native_control_flow_causal_virtual_time`：modeled device callable 使用 zero-duration replacement，完整 graph frontier 只推进虚拟时钟。`--native-kernel-delay` 仅生成真实等待 modeled duration 的诊断 plan，不具备 accelerated acceptance 资格；`--diagnostic-analytical-graph` 允许 wall timing override，同样不得验收。
 
 缺 predecessor、cycle、callable model、resource mapping、collective edge 或 feature family时 fail closed。
 
@@ -38,6 +40,7 @@ python scripts/run_timewarp_simulator.py \
   --telemetry /path/to/run/telemetry.jsonl \
   --trace /path/to/run/trace.jsonl \
   --snapshot /path/to/run/snapshot.json \
+  --expected-completed-steps "$EXPECTED_MEASURED_STEPS" \
   -- <serving command>
 ```
 
@@ -55,7 +58,7 @@ TimeKeeper 使用共享 monotonic virtual offset：
 - TTFT/TPOT/E2EL residual；
 - 按 workload、rank、caller、site 调整 duration；
 - duration scale/bias、人工补时；
-- zero-duration stub 冒充 modeled work。
+- 无 causal frontier、graph/step delivery和正向 virtual jump的 zero-duration stub；
 
 native timing只能用于最终 validation。
 
@@ -67,4 +70,4 @@ native timing只能用于最终 validation。
 
 必须与 sleep 使用相同请求数据集，并在 adjacent `native-A -> sleep -> timewarp -> native-B` bracket中验证 TTFT/TPOT/E2EL。每个 case和 mean/p50/p95/p99 绝对误差均 `<=5%`；精度未通过前不评价加速比。
 
-snapshot/trace 至少证明：无 deadline overrun、无 pending step/output、无 unknown graph、所有 modeled callable执行且没有 unmodeled execution。结果文件存放在 repository 外。
+snapshot/trace 至少证明：`graph_events > 0`、预期 scheduler steps 全部完成、`jumps > 0`、`jumped_ns > 0`、无 deadline overrun、无 pending step/output、无 unknown graph、所有 modeled callable执行且没有 unmodeled execution。结果文件存放在 repository 外。

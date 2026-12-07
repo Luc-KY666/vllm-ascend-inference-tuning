@@ -8,15 +8,18 @@ model name.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 _LOCK = threading.Lock()
+_ARTIFACT_MATERIALIZE_LOCK = threading.Lock()
 _PROFILE_INSTALLED = False
 _PROGRAM_NAMES: dict[int, str] = {}
 
@@ -292,6 +295,8 @@ def _label_program(program: Any, name: str) -> None:
     _PROGRAM_NAMES[id(program)] = name
     setattr(program, "_pypto_simulator_program_name", name)
     output_dir = Path(program.output_dir).resolve()
+    if any((directory / "artifact_manifest.json").is_file() for directory in (output_dir, *output_dir.parents)):
+        return
     sidecar = {"schema_version": 1, "program": name, "output_dir": str(output_dir)}
     for directory in (output_dir, *output_dir.glob("next_levels/*")):
         if directory.is_dir():
@@ -457,22 +462,43 @@ def required_virtual_memory_operations() -> list[str]:
     return []
 
 
+_PAGED_ATTENTION_KERNELS = {
+    "qwen_paged_attention_aic",
+    "qwen_paged_attention_aiv",
+}
+_TP_CONTROL_KERNELS = {
+    "tp_clear_credits",
+    "tp_publish",
+    "tp_publish_0",
+    "tp_ready",
+    "tp_ready_0",
+    "tp_reduce",
+    "tp_reduce_0",
+    "tp_release",
+    "tp_release_0",
+    "tp_reuse",
+    "tp_reuse_0",
+    "tp_wait",
+    "tp_wait_0",
+}
+
+
 def required_latency_context_kernels() -> list[str]:
-    return ["qwen_paged_attention_aic", "qwen_paged_attention_aiv"]
+    return sorted(_PAGED_ATTENTION_KERNELS | _TP_CONTROL_KERNELS)
 
 
 def kernel_latency_context(
     kernel_name: str, runtime_features: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Return exact value-dependent work coordinates for paged attention."""
-    if kernel_name not in {"qwen_paged_attention_aic", "qwen_paged_attention_aiv"}:
+    """Return exact value-dependent work coordinates for attention and TP control."""
+    if kernel_name not in _PAGED_ATTENTION_KERNELS | _TP_CONTROL_KERNELS:
         return None
     signature = runtime_features.get("slot_signature")
     if isinstance(signature, list) and signature:
         rows = []
         for index, row in enumerate(signature):
             if not isinstance(row, dict) or row.get("slot_index") != index:
-                raise RuntimeError("paged-attention latency context needs ordered slots")
+                raise RuntimeError("latency context needs ordered slots")
             rows.append([int(row["token_count"]), int(row["position"])])
         return {
             "phase": str(runtime_features.get("phase", "")),
@@ -484,12 +510,12 @@ def kernel_latency_context(
         tokens = int(runtime_features["tokens_per_slot"])
         position = int(runtime_features["position"])
         if batch < 1 or tokens < 1 or position < 0:
-            raise RuntimeError("paged-attention latency context is out of range")
+            raise RuntimeError("latency context is out of range")
         return {
             "phase": str(runtime_features["phase"]),
             "slot_token_positions": [[tokens, position] for _ in range(batch)],
         }
-    raise RuntimeError("paged-attention runtime features lack position coordinates")
+    raise RuntimeError("runtime features lack latency-context position coordinates")
 
 
 def validate_latency_feature_projection(
@@ -1327,21 +1353,99 @@ def _project_timewarp_bqp_features(requested: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def _causal_dispatch_identity(program: str, rank: int) -> int:
+    if rank not in (0, 1):
+        raise RuntimeError(f"unsupported causal TP rank {rank}")
+    return (rank << 24) | int(hashlib.sha256(program.encode("ascii")).hexdigest()[:6], 16)
+
+
+def _merge_causal_runtime_records(
+    expected: set[str],
+    records: dict[tuple[str, int], dict[str, Any]],
+) -> tuple[int, int]:
+    """Merge exact TP2 child horizons on the observed host call timeline."""
+    expected_keys = {(program, rank) for program in expected for rank in (0, 1)}
+    actual_keys = set(records)
+    if actual_keys != expected_keys:
+        raise RuntimeError(
+            "causal runtime rank/program coverage mismatch: "
+            f"missing={sorted(expected_keys - actual_keys)}, "
+            f"extra={sorted(actual_keys - expected_keys)}"
+        )
+    rank_frontier = {0: 0, 1: 0}
+    ordered = sorted(
+        expected,
+        key=lambda program: max(
+            int(records[(program, rank)]["called_offset_ns"]) for rank in (0, 1)
+        ),
+    )
+    for program in ordered:
+        start = max(
+            rank_frontier[0],
+            rank_frontier[1],
+            int(records[(program, 0)]["called_offset_ns"]),
+            int(records[(program, 1)]["called_offset_ns"]),
+        )
+        duration = max(
+            int(records[(program, 0)]["horizon_ns"]),
+            int(records[(program, 1)]["horizon_ns"]),
+        )
+        finish = start + duration
+        rank_frontier[0] = finish
+        rank_frontier[1] = finish
+    return rank_frontier[0], len(ordered)
+
+
+def _merge_tp_task_replay_records(
+    expected: set[str],
+    records: dict[tuple[str, int], dict[str, Any]],
+    graph_duration_ns: dict[str, int],
+) -> tuple[int, int]:
+    expected_keys = {(program, rank) for program in expected for rank in (0, 1)}
+    if set(records) != expected_keys or set(graph_duration_ns) != expected:
+        raise RuntimeError("TP task replay coverage does not match runtime rank/program coverage")
+    rank_frontier = {0: 0, 1: 0}
+    ordered = sorted(
+        expected,
+        key=lambda program: max(
+            int(records[(program, rank)]["called_offset_ns"]) for rank in (0, 1)
+        ),
+    )
+    for program in ordered:
+        start = max(
+            rank_frontier[0],
+            rank_frontier[1],
+            int(records[(program, 0)]["called_offset_ns"]),
+            int(records[(program, 1)]["called_offset_ns"]),
+        )
+        duration = int(graph_duration_ns[program])
+        if duration <= 0:
+            raise RuntimeError(f"invalid paired TP task graph duration for {program}: {duration}")
+        finish = start + duration
+        rank_frontier[0] = finish
+        rank_frontier[1] = finish
+    return rank_frontier[0], len(ordered)
+
+
 def install_timewarp(
     *,
     plan: dict[str, Any],
     timekeeper: Any,
     client: Any,
     sleep_hook: Any,
+    validate_graph: Any,
     report_graph: Any,
 ) -> None:
-    """Bridge standalone batches to timekeeper steps and virtual token timestamps."""
+    """Bridge standalone batches to batch-end causal virtual time."""
     import os
+    import threading
     import time as real_time
 
     import serving.schedule as schedule_module
+    from pypto.runtime import distributed_runner
     from serving.runtime import TensorParallelRunner
 
+    strategy = str(plan.get("timewarp", {}).get("execution_strategy", ""))
     clock = timekeeper.SharedClock(os.environ["PYPTO_TIMEWARP_CLOCK"])
 
     class VirtualScheduleTime:
@@ -1364,58 +1468,249 @@ def install_timewarp(
     original_execute = TensorParallelRunner._execute_model
     original_worker_call = TensorParallelRunner._worker_call
     original_run_batch = TensorParallelRunner.run_batch
-    step_models = {
-        json.dumps(model["features"], sort_keys=True, separators=(",", ":")): model
-        for model in plan.get("timewarp", {}).get("step_models", [])
-    }
-    active_features: dict[int, dict[str, Any]] = {}
-    step_id = 0
 
-    def worker_call(self, method, *args, **kwargs):
-        if method == "run" and args and _program_name(args[0]) == "zero":
-            features = _aux_features("zero")
-            for child_name in _child_program_names(args[0]):
+    # Retain the explicit analytical-graph mode as a rejected diagnostic. The
+    # acceptance strategy below never calls report_graph.
+    if strategy == "diagnostic_zero_duration_analytical_graph":
+        def diagnostic_worker_call(self, method, *args, **kwargs):
+            if method == "run" and args and _program_name(args[0]) == "zero":
+                features = _aux_features("zero")
+                for child_name in _child_program_names(args[0]):
+                    report_graph(child_name, features)
+            return original_worker_call(self, method, *args, **kwargs)
+
+        def diagnostic_execute(self, kind, slots, sequences, positions, previous=None, snapshot_mode=0):
+            parent = self.programs[kind]
+            features = _project_timewarp_bqp_features(
+                _model_features(self, kind, slots, sequences, positions)
+            )
+            for child_name in _child_program_names(parent):
                 report_graph(child_name, features)
-        return original_worker_call(self, method, *args, **kwargs)
+            return original_execute(self, kind, slots, sequences, positions, previous, snapshot_mode)
+
+        diagnostic_step_id = 0
+
+        def diagnostic_run_batch(self, slots):
+            nonlocal diagnostic_step_id
+            diagnostic_step_id += 1
+            key = client.step_key(0, diagnostic_step_id)
+            previous = client.current_step()
+            client.begin_step(key)
+            client.set_current_step(key)
+            try:
+                result = original_run_batch(self, slots)
+                client.seal_step(key)
+                client.wait_step(key)
+                return result
+            finally:
+                client.set_current_step(previous)
+
+        TensorParallelRunner._execute_model = diagnostic_execute
+        TensorParallelRunner._worker_call = diagnostic_worker_call
+        TensorParallelRunner.run_batch = diagnostic_run_batch
+        return
+
+    if strategy not in {
+        "native_control_flow_causal_virtual_time",
+        "native_control_flow_tp_task_causal_replay",
+    }:
+        raise RuntimeError(f"unsupported standalone timewarp strategy {strategy!r}")
+    tp_task_replay = strategy == "native_control_flow_tp_task_causal_replay"
+
+    result_raw = os.environ.get("PYPTO_CAUSAL_TIMEWARP_RESULTS", "").strip()
+    if not result_raw:
+        raise RuntimeError("PYPTO_CAUSAL_TIMEWARP_RESULTS is required for causal virtual time")
+    result_path = Path(result_raw).resolve()
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    if result_path.exists() and result_path.stat().st_size:
+        raise RuntimeError(f"causal result stream is not empty: {result_path}")
+    result_path.touch(exist_ok=True)
+
+    class BatchCausalTimeline:
+        def __init__(self) -> None:
+            self.started_ns = real_time.perf_counter_ns()
+            self.expected: set[str] | None = None
+            self.call_offsets: dict[tuple[str, int], int] = {}
+            self.records: dict[tuple[str, int], dict[str, Any]] = {}
+            self.graph_duration_ns: dict[str, int] = {}
+            self.lock = threading.Lock()
+
+        def configure(self, children: list[str], features: dict[str, Any]) -> None:
+            expected = set(children)
+            if not expected or len(expected) != len(children):
+                raise RuntimeError(f"invalid causal child program set: {children}")
+            graph_duration_ns: dict[str, int] = {}
+            tp_graph_count = 0
+            for child in children:
+                model = validate_graph(child, features)
+                if tp_task_replay:
+                    if model.get("scheduler") != "paired_tp2_task_dag_resource_list_v1":
+                        raise RuntimeError(f"invalid paired TP task graph for {child}: {model}")
+                    if bool(model.get("tp_protocol_virtualized", False)):
+                        if int(model.get("tp_wait_rendezvous_count", 0)) <= 0:
+                            raise RuntimeError(f"paired TP task graph has no rendezvous: {child}")
+                        tp_graph_count += 1
+                    duration_ns = round(float(model["duration_us"]) * 1000.0)
+                    if duration_ns <= 0:
+                        raise RuntimeError(f"paired TP task graph has invalid duration: {child}")
+                    graph_duration_ns[child] = duration_ns
+            if tp_task_replay and tp_graph_count == 0:
+                raise RuntimeError("paired TP task batch contains no virtualized TP protocol")
+            with self.lock:
+                if self.expected is not None and self.expected != expected:
+                    raise RuntimeError(
+                        f"one batch selected multiple child program sets: {self.expected} vs {expected}"
+                    )
+                self.expected = expected
+                self.graph_duration_ns = graph_duration_ns
+
+        def record_call(self, program: str, worker: int, called_ns: int) -> None:
+            key = (program, worker)
+            with self.lock:
+                if self.expected is None or program not in self.expected:
+                    raise RuntimeError(f"unexpected runtime causal program {program!r}")
+                if key in self.call_offsets:
+                    raise RuntimeError(f"duplicate runtime causal submit for {program} rank {worker}")
+                self.call_offsets[key] = called_ns - self.started_ns
+
+        def ingest(self, values: list[dict[str, Any]]) -> None:
+            with self.lock:
+                if self.expected is None:
+                    raise RuntimeError("causal batch observed no model dispatch")
+                expected_by_identity = {
+                    _causal_dispatch_identity(program, rank): (program, rank)
+                    for program in self.expected
+                    for rank in (0, 1)
+                }
+                call_offsets = dict(self.call_offsets)
+            if set(call_offsets) != set(expected_by_identity.values()):
+                raise RuntimeError("causal submit rank/program coverage is incomplete")
+            for record in values:
+                identity = int(record.get("dispatch_identity", 0))
+                if int(record.get("magic", 0)) != 0x5059544F43545731:
+                    raise RuntimeError(f"runtime causal metadata was not activated: {record}")
+                key = expected_by_identity.get(identity)
+                if key is None:
+                    raise RuntimeError(f"unknown runtime causal dispatch identity {identity:#x}")
+                horizon_ticks = int(record.get("horizon_ticks", 0))
+                modeled = int(record.get("modeled_subtasks", 0))
+                total = int(record.get("total_subtasks", 0))
+                if horizon_ticks <= 0 or modeled <= 0 or total < modeled:
+                    raise RuntimeError(f"invalid runtime causal result for {key}: {record}")
+                with self.lock:
+                    if key in self.records:
+                        raise RuntimeError(f"duplicate runtime causal result for {key}")
+                    self.records[key] = {
+                        **record,
+                        "called_offset_ns": call_offsets[key],
+                        "horizon_ns": horizon_ticks * 20,
+                    }
+
+        def finish(self) -> tuple[int, int]:
+            with self.lock:
+                if self.expected is None:
+                    raise RuntimeError("causal batch observed no model dispatch")
+                records = dict(self.records)
+                expected = set(self.expected)
+                graph_duration_ns = dict(self.graph_duration_ns)
+            if tp_task_replay:
+                return _merge_tp_task_replay_records(
+                    expected, records, graph_duration_ns
+                )
+            return _merge_causal_runtime_records(expected, records)
+
+    state_lock = threading.Lock()
+    active_timeline: BatchCausalTimeline | None = None
+    consumed_offset = 0
+    original_submit_chip = distributed_runner._submit_chip
+
+    def read_runtime_results() -> list[dict[str, Any]]:
+        nonlocal consumed_offset
+        with state_lock:
+            with result_path.open("r", encoding="ascii") as stream:
+                stream.seek(consumed_offset)
+                lines = [line for line in stream if line.strip()]
+                consumed_offset = stream.tell()
+        values = [json.loads(line) for line in lines]
+        if any(value.get("schema_version") != 1 for value in values):
+            raise RuntimeError(f"invalid causal result schema: {values}")
+        return values
+
+    def await_runtime_results(expected_count: int) -> list[dict[str, Any]]:
+        deadline = real_time.monotonic() + 60.0
+        values: list[dict[str, Any]] = []
+        while len(values) < expected_count:
+            values.extend(read_runtime_results())
+            if len(values) >= expected_count:
+                break
+            if real_time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"timed out awaiting causal child completion: {len(values)}/{expected_count} results"
+                )
+            real_time.sleep(0.001)
+        if len(values) != expected_count:
+            raise RuntimeError(
+                f"causal child completion count mismatch: {len(values)} != {expected_count}"
+            )
+        return values
+
+    def submit_chip(orch, callable_id, task_args, config, worker):
+        nonlocal active_timeline
+        with state_lock:
+            timeline = active_timeline
+        called_ns = real_time.perf_counter_ns()
+        result = original_submit_chip(orch, callable_id, task_args, config, worker)
+        if timeline is None:
+            return result
+        program = getattr(orch, "_dfx_chip_names", {}).get(id(callable_id))
+        if not program:
+            raise RuntimeError("causal child dispatch has no runtime program identity")
+        if worker is None:
+            raise RuntimeError(f"causal child dispatch {program} is not rank-bound")
+        timeline.record_call(str(program), int(worker), called_ns)
+        return result
 
     def execute_model(self, kind, slots, sequences, positions, previous=None, snapshot_mode=0):
+        with state_lock:
+            timeline = active_timeline
+        if timeline is None:
+            raise RuntimeError("model dispatch occurred outside a causal batch")
         parent = self.programs[kind]
-        raw_features = _model_features(self, kind, slots, sequences, positions)
-        features = _project_timewarp_bqp_features(raw_features)
-        active_features[id(self)] = features
-        for child_name in _child_program_names(parent):
-            report_graph(child_name, features)
-        return original_execute(
-            self, kind, slots, sequences, positions, previous, snapshot_mode
+        features = _project_timewarp_bqp_features(
+            _model_features(self, kind, slots, sequences, positions)
         )
+        timeline.configure(_child_program_names(parent), features)
+        return original_execute(self, kind, slots, sequences, positions, previous, snapshot_mode)
+
+    step_id = 0
 
     def run_batch(self, slots):
-        nonlocal step_id
+        nonlocal step_id, active_timeline, consumed_offset
         step_id += 1
         key = client.step_key(0, step_id)
         previous = client.current_step()
-        client.begin_step(key)
+        client.begin_step(key, defer_clock=True)
         client.set_current_step(key)
-        active_features.pop(id(self), None)
+        timeline = BatchCausalTimeline()
+        with state_lock:
+            if active_timeline is not None:
+                raise RuntimeError("overlapping standalone causal batches are unsupported")
+            with result_path.open("rb") as stream:
+                consumed_offset = stream.seek(0, os.SEEK_END)
+            active_timeline = timeline
         try:
             result = original_run_batch(self, slots)
-            features = active_features.get(id(self))
-            if features is not None:
-                model = step_models.get(
-                    json.dumps(features, sort_keys=True, separators=(",", ":"))
-                )
-                if model is not None:
-                    client.set_step_duration(
-                        key, round(float(model["duration_us"]) * 1000.0)
-                    )
-            client.seal_step(key)
-            client.wait_step(key)
+            timeline.ingest(await_runtime_results(4))
+            duration_ns, event_count = timeline.finish()
+            client.complete_step(key, duration_ns, event_count)
             return result
         finally:
+            with state_lock:
+                active_timeline = None
             client.set_current_step(previous)
 
+    distributed_runner._submit_chip = submit_chip
     TensorParallelRunner._execute_model = execute_model
-    TensorParallelRunner._worker_call = worker_call
     TensorParallelRunner.run_batch = run_batch
 
 
@@ -1605,6 +1900,24 @@ def normalize_sleep_features(
     return projected
 
 
+def _materialize_mutable_artifact(program: Any) -> Path:
+    with _ARTIFACT_MATERIALIZE_LOCK:
+        artifact_runtime = vars(program).get("_artifact_runtime")
+        if artifact_runtime is None:
+            return Path(program.output_dir)
+        run_root = Path(artifact_runtime.run_directory).resolve()
+        run_root.mkdir(parents=True, exist_ok=True)
+        key_prefix = artifact_runtime.handle.key.digest[:16]
+        run_directory = Path(tempfile.mkdtemp(
+            prefix=f"simulator-materialized-{key_prefix}-",
+            dir=run_root,
+        ))
+        artifact_runtime.handle.materialize(run_directory)
+        program._output_dir = run_directory
+        program._artifact_runtime = None
+        return run_directory
+
+
 def install_sleep_dispatch(
     *,
     models: dict[str, dict[int, dict[str, Any]]],
@@ -1674,6 +1987,7 @@ def install_sleep_dispatch(
     compile_switch_lock = threading.Lock()
 
     def assemble_program(compiled):
+        _materialize_mutable_artifact(compiled)
         previous = getattr(assembly_context, "key", None)
         assembly_context.key = getattr(compiled, "_pypto_sleep_feature_key", None)
         try:

@@ -52,15 +52,37 @@ def _load_plan() -> dict[str, Any]:
         )
     )
     if strategy not in {
+        "native_control_flow_causal_virtual_time",
         "native_control_flow_causal_kernel_delay",
+        "native_control_flow_tp_task_causal_replay",
         "diagnostic_zero_duration_analytical_graph",
     }:
         raise TimewarpHookError(f"unsupported timewarp execution strategy: {strategy}")
-    if strategy == "native_control_flow_causal_kernel_delay":
+    if strategy in {
+        "native_control_flow_causal_virtual_time",
+        "native_control_flow_causal_kernel_delay",
+        "native_control_flow_tp_task_causal_replay",
+    }:
         if plan.get("timewarp", {}).get("native_wall_timing_used") is not False:
             raise TimewarpHookError("causal timewarp must declare native_wall_timing_used=false")
         if plan.get("timewarp", {}).get("step_models"):
             raise TimewarpHookError("causal timewarp cannot contain scheduler-step timing models")
+    if strategy == "native_control_flow_causal_virtual_time":
+        if plan.get("timewarp", {}).get("acceptance_eligible") is not True:
+            raise TimewarpHookError("causal virtual-time plan is not acceptance eligible")
+        if plan.get("timewarp", {}).get("replacement_execution") != (
+            "zero_device_delay_with_modeled_causal_frontier"
+        ):
+            raise TimewarpHookError("causal virtual-time plan has invalid replacement execution")
+    if strategy == "native_control_flow_tp_task_causal_replay":
+        if plan.get("timewarp", {}).get("acceptance_eligible") is not False:
+            raise TimewarpHookError("TP task causal replay must remain diagnostic until validated")
+        if plan.get("timewarp", {}).get("causal_horizon_source") != "paired_tp2_task_dag_replay":
+            raise TimewarpHookError("TP task causal replay has invalid horizon source")
+        if plan.get("timewarp", {}).get("replacement_execution") != (
+            "zero_device_delay_with_modeled_causal_frontier"
+        ):
+            raise TimewarpHookError("TP task causal replay has invalid replacement execution")
     if not isinstance(graph_models, list) or not graph_models:
         raise TimewarpHookError("timewarp plan has no graph models")
     graph_keys = set()
@@ -177,10 +199,9 @@ def _install_serving_bridge(
 
     graph_models = list(plan["timewarp"]["graph_models"])
     strategy = str(plan["timewarp"]["execution_strategy"])
-    causal_kernel_delay = strategy == "native_control_flow_causal_kernel_delay"
-    if causal_kernel_delay:
-        # Causal mode already executes every modeled kernel delay inside the native
-        # control flow. A timekeeper step bridge would add non-model request latency.
+    native_kernel_delay = strategy == "native_control_flow_causal_kernel_delay"
+    if native_kernel_delay:
+        # This diagnostic mode already executes every modeled delay in real time.
         return
     client = timekeeper.TimewarpClient()
 
@@ -190,10 +211,11 @@ def _install_serving_bridge(
         if not callable(bridge):
             raise TimewarpHookError("standalone model adapter has no install_timewarp bridge")
 
+        def validate_graph(program: str, requested: dict[str, Any] | None) -> dict[str, Any]:
+            return _select_graph_model(program, requested, graph_models, sleep_hook)
+
         def report_graph(program: str, requested: dict[str, Any] | None) -> None:
-            if causal_kernel_delay:
-                return
-            model = _select_graph_model(program, requested, graph_models, sleep_hook)
+            model = validate_graph(program, requested)
             duration_ns = round(float(model["duration_us"]) * 1000.0)
             slack_ns = round(float(model.get("deadline_slack_us", 0.0)) * 1000.0)
             client.graph(program, duration_ns, slack_ns)
@@ -203,6 +225,7 @@ def _install_serving_bridge(
             timekeeper=timekeeper,
             client=client,
             sleep_hook=sleep_hook,
+            validate_graph=validate_graph,
             report_graph=report_graph,
         )
         return
@@ -215,8 +238,6 @@ def _install_serving_bridge(
     client = timekeeper.TimewarpClient()
 
     def report_graph(program: str, args: tuple[Any, ...], owner: Any) -> None:
-        if causal_kernel_delay:
-            return
         requested = sleep_hook._dispatch_features(program, args, owner)
         model = _select_graph_model(program, requested, graph_models, sleep_hook)
         duration_ns = round(float(model["duration_us"]) * 1000.0)

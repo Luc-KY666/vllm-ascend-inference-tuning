@@ -256,6 +256,117 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
                 ["model_fwd", "packed_greedy_fwd"],
             )
 
+    def test_tp_task_replay_merges_paired_graph_durations_after_runtime_validation(self) -> None:
+        records = {
+            ("model", 0): {"called_offset_ns": 3, "horizon_ns": 999},
+            ("model", 1): {"called_offset_ns": 5, "horizon_ns": 999},
+            ("greedy", 0): {"called_offset_ns": 20, "horizon_ns": 999},
+            ("greedy", 1): {"called_offset_ns": 21, "horizon_ns": 999},
+        }
+        duration, events = self.adapter._merge_tp_task_replay_records(
+            {"model", "greedy"}, records, {"model": 100, "greedy": 10}
+        )
+        self.assertEqual(duration, 115)
+        self.assertEqual(events, 2)
+
+        with self.assertRaisesRegex(RuntimeError, "coverage"):
+            self.adapter._merge_tp_task_replay_records(
+                {"model", "greedy"}, records, {"model": 100}
+            )
+
+    def test_materialize_mutable_artifact_detaches_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "immutable"
+            source.mkdir()
+            (source / "payload").write_text("generated", encoding="ascii")
+            target = root / "run" / "artifact"
+            target.mkdir(parents=True)
+            (target / "private-build-source").write_text("retained", encoding="ascii")
+
+            class Handle:
+                key = SimpleNamespace(digest="a" * 64)
+
+                def materialize(self, directory):
+                    self.assert_empty_directory(directory)
+                    (directory / "payload").write_bytes((source / "payload").read_bytes())
+
+                @staticmethod
+                def assert_empty_directory(directory):
+                    if not directory.is_dir() or any(directory.iterdir()):
+                        raise AssertionError("materialize destination was not a new empty directory")
+
+            class Program:
+                def __init__(self):
+                    self._output_dir = source
+                    self._artifact_runtime = SimpleNamespace(
+                        run_directory=target, handle=Handle()
+                    )
+
+                @property
+                def output_dir(self):
+                    return self._output_dir
+
+            program = Program()
+            results = []
+            errors = []
+
+            def materialize():
+                try:
+                    results.append(self.adapter._materialize_mutable_artifact(program))
+                except Exception as exc:  # pragma: no cover - asserted below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=materialize) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(set(results)), 1)
+            materialized = results[0]
+            self.assertEqual(materialized.parent, target)
+            self.assertTrue(materialized.name.startswith("simulator-materialized-aaaaaaaaaaaaaaaa-"))
+            self.assertEqual(program.output_dir, materialized)
+            self.assertIsNone(program._artifact_runtime)
+            self.assertEqual(
+                self.adapter._materialize_mutable_artifact(program), materialized
+            )
+            self.assertEqual((materialized / "payload").read_text(encoding="ascii"), "generated")
+
+            second_program = Program()
+            second = self.adapter._materialize_mutable_artifact(second_program)
+            self.assertNotEqual(second, materialized)
+            self.assertEqual(second.parent, target)
+            self.assertEqual((second / "payload").read_text(encoding="ascii"), "generated")
+            self.assertEqual(
+                (target / "private-build-source").read_text(encoding="ascii"), "retained"
+            )
+            self.assertEqual((source / "payload").read_text(encoding="ascii"), "generated")
+
+    def test_program_label_does_not_mutate_immutable_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            child = root / "next_levels" / "model_fwd"
+            child.mkdir(parents=True)
+            (root / "artifact_manifest.json").write_text("{}\n", encoding="ascii")
+            program = SimpleNamespace(output_dir=str(root))
+            self.adapter._label_program(program, "target")
+            self.assertEqual(self.adapter._program_name(program), "target")
+            self.assertFalse((root / "dispatch_program.json").exists())
+            self.assertFalse((child / "dispatch_program.json").exists())
+
+    def test_program_label_writes_sidecars_for_mutable_profile_build(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            child = root / "next_levels" / "model_fwd"
+            child.mkdir(parents=True)
+            program = SimpleNamespace(output_dir=str(root))
+            self.adapter._label_program(program, "target")
+            self.assertTrue((root / "dispatch_program.json").is_file())
+            self.assertTrue((child / "dispatch_program.json").is_file())
+
     def test_request_control_evidence_overrides_default_token(self) -> None:
         task = {
             "task_name": "qwen_greedy_local_merge",
@@ -501,10 +612,11 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
             self.adapter._project_timewarp_bqp_features(permuted)
 
     def test_required_latency_context_kernels_are_declared(self) -> None:
-        self.assertEqual(
-            self.adapter.required_latency_context_kernels(),
-            ["qwen_paged_attention_aic", "qwen_paged_attention_aiv"],
-        )
+        required = self.adapter.required_latency_context_kernels()
+        self.assertIn("qwen_paged_attention_aic", required)
+        self.assertIn("qwen_paged_attention_aiv", required)
+        self.assertIn("tp_wait", required)
+        self.assertIn("tp_reduce_0", required)
 
         exact = {
             "phase": "prefill",
@@ -527,6 +639,10 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
         )
         self.assertEqual(
             self.adapter.kernel_latency_context("qwen_paged_attention_aic", exact),
+            expected,
+        )
+        self.assertEqual(
+            self.adapter.kernel_latency_context("tp_wait", exact),
             expected,
         )
         self.assertIsNone(
@@ -671,6 +787,32 @@ class Qwen38StandaloneAdapterTests(unittest.TestCase):
             [name for name, _fields in scheduler.traces],
             ["profile_admission_gate_released", "profile_admission_gate_released"],
         )
+
+    def test_causal_runtime_merge_preserves_tp_pair_and_child_order(self) -> None:
+        records = {
+            ("model_fwd", 0): {"called_offset_ns": 100, "horizon_ns": 1_000},
+            ("model_fwd", 1): {"called_offset_ns": 150, "horizon_ns": 1_100},
+            ("packed_greedy_fwd", 0): {
+                "called_offset_ns": 300,
+                "horizon_ns": 200,
+            },
+            ("packed_greedy_fwd", 1): {
+                "called_offset_ns": 350,
+                "horizon_ns": 250,
+            },
+        }
+        duration, events = self.adapter._merge_causal_runtime_records(
+            {"model_fwd", "packed_greedy_fwd"}, records
+        )
+        self.assertEqual(duration, 1_500)
+        self.assertEqual(events, 2)
+
+    def test_causal_runtime_merge_fails_closed_on_missing_rank(self) -> None:
+        records = {
+            ("model_fwd", 0): {"called_offset_ns": 100, "horizon_ns": 1_000},
+        }
+        with self.assertRaisesRegex(RuntimeError, "coverage mismatch"):
+            self.adapter._merge_causal_runtime_records({"model_fwd"}, records)
 
     def test_target_features_are_derived_from_runtime_state(self) -> None:
         runner = SimpleNamespace(

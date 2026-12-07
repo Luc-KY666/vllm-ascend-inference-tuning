@@ -55,10 +55,22 @@ fi
 git -C "$pypto" fetch --tags origin
 git -C "$pypto" checkout --detach "$pypto_commit"
 git -C "$pypto" submodule update --init --recursive
-[[ -z "$(git -C "$pypto" status --short --ignore-submodules=none)" ]] || {
-  echo "PyPTO checkout is not clean after pinning" >&2
+[[ -z "$(git -C "$pypto" status --short --ignore-submodules=dirty)" ]] || {
+  echo "PyPTO checkout outside the runtime submodule is not clean after pinning" >&2
   exit 2
 }
+
+runtime_patch="$bundle/patches/qwen38-causal-timewarp-runtime.patch"
+if git -C "$pypto/runtime" apply --reverse --check "$runtime_patch" >/dev/null 2>&1; then
+  echo "causal timewarp runtime patch already applied"
+else
+  [[ -z "$(git -C "$pypto/runtime" status --short --ignore-submodules=none)" ]] || {
+    echo "PyPTO runtime checkout has changes other than the causal timewarp patch" >&2
+    exit 2
+  }
+  git -C "$pypto/runtime" apply --check "$runtime_patch"
+  git -C "$pypto/runtime" apply "$runtime_patch"
+fi
 
 patch="$bundle/patches/qwen38-serving-simulator.patch"
 if git -C "$qwen" apply --reverse --check "$patch" >/dev/null 2>&1; then

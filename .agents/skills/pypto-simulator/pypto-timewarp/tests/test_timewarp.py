@@ -31,6 +31,7 @@ class TimewarpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.builder = load("build_timewarp_plan.py")
+        cls.tp_audit = load("audit_tp_control_latency.py")
         cls.clock_module = load("timekeeper.py")
         cls.hook = load("install_timewarp_hook.py")
         cls.launcher = load("run_timewarp_simulator.py")
@@ -38,6 +39,148 @@ class TimewarpTests(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         cls.benchmark = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.benchmark)
+
+    def test_paired_tp_task_replay_ignores_wait_samples_and_merges_reuse(self) -> None:
+        def task(task_id, name, dependencies, func_id, duration, reuse=None):
+            value = {
+                "task_id": str(task_id),
+                "task_name": name,
+                "dependencies": [str(item) for item in dependencies],
+                "kernel_ids": [-1, func_id, -1],
+                "block_num": 1,
+                "predicted_duration_us": duration,
+                "predicted_subslot_durations_us": {"AIV0": duration},
+            }
+            if reuse is not None:
+                value["_tp_reuse_service_us"] = reuse
+            return value
+
+        def ranked(rank):
+            compute_duration = 100.0 if rank == 0 else 120.0
+            publish = 3.0 if rank == 0 else 4.0
+            reduce = 10.0 if rank == 0 else 12.0
+            return [
+                {
+                    "task_id": "1",
+                    "task_name": "compute_1",
+                    "dependencies": [],
+                    "kernel_ids": [1, -1, -1],
+                    "block_num": 1,
+                    "features": {"rank": rank},
+                },
+                task(2, "tp_reuse", [], 2, 500.0, reuse=1.0),
+                task(3, "tp_publish", [1, 2], 3, publish),
+                task(4, "tp_ready", [3], 4, 1.0),
+                task(5, "tp_wait", [4], 5, 999.0),
+                task(6, "tp_reduce", [5], 6, reduce),
+                task(7, "tp_release", [6], 7, 1.0),
+                {
+                    "task_id": "8",
+                    "task_name": "compute_2",
+                    "dependencies": [7],
+                    "kernel_ids": [8, -1, -1],
+                    "block_num": 1,
+                    "features": {"rank": rank},
+                },
+                task(9, "tp_reuse", [], 2, 500.0, reuse=1.0),
+                task(10, "tp_publish", [8, 9], 3, publish),
+                task(11, "tp_ready", [10], 4, 1.0),
+                task(12, "tp_wait", [11], 5, 999.0),
+                task(13, "tp_reduce", [12], 6, reduce),
+                task(14, "tp_release", [13], 7, 1.0),
+            ]
+
+        models = {
+            ("p", 1): {
+                "duration_us": 100.0,
+                "rank_variants": [
+                    {"chip_rank": 0, "duration_us": 100.0},
+                    {"chip_rank": 1, "duration_us": 120.0},
+                ],
+            },
+            ("p", 8): {"duration_us": 2.0},
+        }
+        preserved = {("p", func_id) for func_id in range(2, 8)}
+        graph = self.builder._schedule_tp_task_pair_graph(
+            "p", {0: ranked(0), 1: ranked(1)}, models, 1, preserved
+        )
+        self.assertEqual(graph["tp_wait_rendezvous_count"], 2)
+        self.assertEqual(graph["tp_reuse_gate_count"], 2)
+        self.assertEqual(graph["tp_wait_duration_source"], "invalidated_zero_duration_rendezvous")
+        self.assertEqual(graph["rank_horizon_us"], {"0": 156.0, "1": 158.0})
+        self.assertEqual(graph["duration_us"], 158.0)
+
+    def test_tp_virtualization_strategies_merge_rank_frontiers(self) -> None:
+        inputs = {
+            0: {
+                "predecessor_finish_us": 100.0,
+                "reuse_service_us": 1.0,
+                "publish_us": 3.0,
+                "ready_us": 1.0,
+                "reduce_us": 10.0,
+                "release_us": 1.0,
+            },
+            1: {
+                "predecessor_finish_us": 120.0,
+                "reuse_service_us": 2.0,
+                "publish_us": 4.0,
+                "ready_us": 1.0,
+                "reduce_us": 12.0,
+                "release_us": 1.0,
+            },
+        }
+        task = self.tp_audit.virtualize_tp_collective_by_task(inputs)
+        self.assertEqual(task["ready_finish_us_by_rank"], {0: 105.0, 1: 127.0})
+        self.assertEqual(task["wait_finish_us"], 127.0)
+        self.assertEqual(task["rank_finish_us"], {0: 138.0, 1: 140.0})
+        self.assertEqual(task["collective_finish_us"], 140.0)
+
+        group = self.tp_audit.virtualize_tp_collective_as_group(inputs)
+        self.assertEqual(group["collective_start_us"], 120.0)
+        self.assertEqual(group["modeled_duration_us_by_rank"], {0: 16.0, 1: 20.0})
+        self.assertEqual(group["collective_finish_us"], 140.0)
+        self.assertEqual(group["rank_finish_us"], {0: 140.0, 1: 140.0})
+
+    def test_tp_latency_audit_rejects_wait_and_reuse_as_service_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "kernel-profile.json"
+            samples = []
+            for name, values in {
+                "tp_wait": [1.0, 100.0],
+                "tp_wait_0": [1.0, 80.0],
+                "tp_reuse": [1.0, 20.0],
+                "tp_reuse_0": [1.0, 30.0],
+                "tp_reduce": [10.0, 11.0],
+            }.items():
+                samples.append(
+                    {
+                        "signature": {"kernel_name": name, "ordered_input_shapes": [[2, 1]]},
+                        "duration_samples_us": values,
+                        "workload_id": "w1",
+                    }
+                )
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "performance_contract": "duration_by_kernel_name_and_ordered_input_shapes",
+                        "kernel_samples": samples,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = self.tp_audit.audit([path])
+        kernels = {row["kernel_name"]: row for row in result["kernels"]}
+        self.assertFalse(kernels["tp_wait"]["service_fit_eligible"])
+        self.assertEqual(
+            kernels["tp_wait"]["reason"], "rendezvous_wait_invalid_for_service_fit"
+        )
+        self.assertFalse(kernels["tp_reuse"]["service_fit_eligible"])
+        self.assertEqual(
+            kernels["tp_reuse"]["reason"],
+            "contains_twait_requires_service_wait_decomposition",
+        )
+        self.assertTrue(kernels["tp_reduce"]["service_fit_eligible"])
 
     def test_timekeeper_accepts_batched_output_rpc_connections(self) -> None:
         self.assertGreaterEqual(self.clock_module.TimeKeeperServer.request_queue_size, 64)
@@ -71,6 +214,57 @@ class TimewarpTests(unittest.TestCase):
         graph = self.builder._schedule_graph("p", tasks, models, clusters=1)
         self.assertEqual(graph["duration_us"], 13.0)
         self.assertEqual(graph["modeled_block_count"], 3)
+
+    def test_preserved_control_uses_plan_prediction_in_causal_graph(self) -> None:
+        models = {
+            ("p", 1): {
+                "program": "p",
+                "func_id": 1,
+                "duration_us": 5.0,
+            }
+        }
+        tasks = [
+            {
+                "task_id": "1",
+                "dependencies": [],
+                "kernel_ids": [1, -1, -1],
+                "block_num": 2,
+            },
+            {
+                "task_id": "2",
+                "dependencies": ["1"],
+                "kernel_ids": [-1, 2, -1],
+                "block_num": 1,
+                "predicted_duration_us": 3.0,
+                "predicted_subslot_durations_us": {"AIV0": 3.0},
+            },
+        ]
+        preserved = {("p", 2)}
+        without_control = self.builder._schedule_graph(
+            "p", tasks, models, clusters=1, preserved_children=preserved
+        )
+        with_control = self.builder._schedule_graph(
+            "p",
+            tasks,
+            models,
+            clusters=1,
+            preserved_children=preserved,
+            model_preserved_children=True,
+        )
+        self.assertEqual(without_control["duration_us"], 10.0)
+        self.assertEqual(with_control["duration_us"], 13.0)
+
+        tasks[1].pop("predicted_duration_us")
+        tasks[1]["predicted_subslot_durations_us"] = {}
+        with self.assertRaisesRegex(ValueError, "no analytical duration for preserved control"):
+            self.builder._schedule_graph(
+                "p",
+                tasks,
+                models,
+                clusters=1,
+                preserved_children=preserved,
+                model_preserved_children=True,
+            )
 
     def test_analytical_scheduler_rejects_block_indexed_durations(self) -> None:
         models = {
@@ -206,6 +400,11 @@ class TimewarpTests(unittest.TestCase):
                 '{"event":"sleep_graph_wall","program":"p","wall_us":5.0}\n',
                 encoding="ascii",
             )
+            delayed = self.builder.build_timewarp_plan(
+                sleep_plan,
+                1,
+                native_kernel_delay=True,
+            )
             calibrated = self.builder.build_timewarp_plan(
                 sleep_plan,
                 1,
@@ -217,11 +416,20 @@ class TimewarpTests(unittest.TestCase):
         self.assertEqual(result["execution_mode"], "timewarp")
         self.assertEqual(
             result["timewarp"]["execution_strategy"],
-            "native_control_flow_causal_kernel_delay",
+            "native_control_flow_causal_virtual_time",
         )
         self.assertTrue(result["timewarp"]["acceptance_eligible"])
+        self.assertEqual(
+            result["timewarp"]["replacement_execution"],
+            "zero_device_delay_with_modeled_causal_frontier",
+        )
         self.assertFalse(result["timewarp"]["native_wall_timing_used"])
         self.assertEqual(result["timewarp"]["graph_models"][0]["duration_us"], 4.0)
+        self.assertEqual(
+            delayed["timewarp"]["execution_strategy"],
+            "native_control_flow_causal_kernel_delay",
+        )
+        self.assertFalse(delayed["timewarp"]["acceptance_eligible"])
         self.assertEqual(
             calibrated["timewarp"]["execution_strategy"],
             "diagnostic_zero_duration_analytical_graph",
@@ -354,17 +562,22 @@ class TimewarpTests(unittest.TestCase):
                     graph_timing_path=timing,
                 )
 
-    def test_causal_strategy_keeps_kernel_delays_enabled(self) -> None:
-        plan = {
+    def test_virtual_strategy_uses_zero_delay_replacements(self) -> None:
+        delayed = {
             "timewarp": {
                 "execution_strategy": "native_control_flow_causal_kernel_delay"
             }
         }
+        virtual = {
+            "timewarp": {
+                "execution_strategy": "native_control_flow_causal_virtual_time"
+            }
+        }
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.hook._map_shared_environment(plan)
+            self.hook._map_shared_environment(delayed)
             self.assertEqual(os.environ["PYPTO_SLEEP_ZERO_DURATION"], "0")
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.hook._map_shared_environment()
+            self.hook._map_shared_environment(virtual)
             self.assertEqual(os.environ["PYPTO_SLEEP_ZERO_DURATION"], "1")
 
     def test_step_timing_is_feature_conditioned_and_requires_three_samples(self) -> None:
@@ -435,6 +648,39 @@ class TimewarpTests(unittest.TestCase):
                 snapshot = keeper.snapshot()
                 self.assertEqual(snapshot["completed_steps"], 0)
                 self.assertEqual(snapshot["deadline_overrun_count"], 0)
+            finally:
+                clock.close()
+
+    def test_causal_completion_is_one_batch_end_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            clock = self.clock_module.SharedClock(Path(temporary) / "clock", create=True)
+            try:
+                keeper = self.clock_module.TimeKeeper(clock)
+                before = keeper.begin_step("0:1", defer_clock=True)
+                time.sleep(0.002)
+                self.assertEqual(clock.now_ns(), before)
+                delivered = keeper.complete_step("0:1", 10_000_000, 2)
+                self.assertGreaterEqual(delivered, before + 10_000_000)
+                snapshot = keeper.snapshot()
+                self.assertEqual(snapshot["graph_events"], 2)
+                self.assertEqual(snapshot["pending_steps"], {})
+                self.assertEqual(snapshot["completed_steps"], 1)
+                self.assertEqual(snapshot["deadline_overrun_count"], 0)
+                self.assertGreater(snapshot["jumped_ns"], 0)
+                with self.assertRaisesRegex(RuntimeError, "unknown step"):
+                    keeper.complete_step("0:1", 10_000_000, 2)
+            finally:
+                clock.close()
+
+    def test_causal_completion_rejects_pre_reserved_graph(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            clock = self.clock_module.SharedClock(Path(temporary) / "clock", create=True)
+            try:
+                keeper = self.clock_module.TimeKeeper(clock)
+                keeper.begin_step("0:1", defer_clock=True)
+                keeper.graph("0:1", "model_fwd", 1)
+                with self.assertRaisesRegex(RuntimeError, "graph reservations"):
+                    keeper.complete_step("0:1", 10, 1)
             finally:
                 clock.close()
 
@@ -589,6 +835,28 @@ class TimewarpTests(unittest.TestCase):
         self.assertIn("write_token()", source)
         self.assertNotIn("sleep_until", source)
         self.assertNotIn("runtime_delay_hook", source)
+
+    def test_launcher_requires_positive_expected_step_count(self) -> None:
+        argv = [
+            "run_timewarp_simulator.py",
+            "--plan",
+            "plan.json",
+            "--memory-profile",
+            "memory.json",
+            "--expected-completed-steps",
+            "10",
+            "--",
+            "echo",
+        ]
+        with mock.patch.object(sys, "argv", argv):
+            args, command = self.launcher.parse_args()
+        self.assertEqual(args.expected_completed_steps, 10)
+        self.assertEqual(command, ["echo"])
+
+        argv[argv.index("10")] = "0"
+        with mock.patch.object(sys, "argv", argv), mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                self.launcher.parse_args()
 
     def test_launcher_publishes_measurement_control_atomically(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

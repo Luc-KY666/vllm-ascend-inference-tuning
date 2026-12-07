@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-_CLOCK_STRUCT = struct.Struct("=Qq")
+_CLOCK_STRUCT = struct.Struct("=QqQQ")
 _CLOCK_SIZE = _CLOCK_STRUCT.size
+_CLOCK_RUNNING = 0
+_CLOCK_FROZEN = 1
 
 
 class SharedClock:
@@ -32,35 +34,78 @@ class SharedClock:
         finally:
             os.close(fd)
         if create:
-            self.write_offset_ns(0)
+            self._write_state(0, _CLOCK_RUNNING, 0)
 
-    def write_offset_ns(self, offset_ns: int) -> None:
-        sequence, _ = _CLOCK_STRUCT.unpack_from(self._map)
+    def _read_state(self) -> tuple[int, int, int]:
+        while True:
+            first, offset_ns, mode, frozen_ns = _CLOCK_STRUCT.unpack_from(self._map)
+            second, _, _, _ = _CLOCK_STRUCT.unpack_from(self._map)
+            if first == second and not first & 1:
+                if mode not in (_CLOCK_RUNNING, _CLOCK_FROZEN):
+                    raise RuntimeError(f"invalid shared-clock mode: {mode}")
+                return int(offset_ns), int(mode), int(frozen_ns)
+
+    def _write_state(self, offset_ns: int, mode: int, frozen_ns: int) -> None:
+        sequence, _, _, _ = _CLOCK_STRUCT.unpack_from(self._map)
         if sequence & 1:
             sequence += 1
-        _CLOCK_STRUCT.pack_into(self._map, 0, sequence + 1, int(offset_ns))
-        _CLOCK_STRUCT.pack_into(self._map, 0, sequence + 2, int(offset_ns))
+        _CLOCK_STRUCT.pack_into(
+            self._map, 0, sequence + 1, int(offset_ns), int(mode), int(frozen_ns)
+        )
+        _CLOCK_STRUCT.pack_into(
+            self._map, 0, sequence + 2, int(offset_ns), int(mode), int(frozen_ns)
+        )
+
+    def write_offset_ns(self, offset_ns: int) -> None:
+        self._write_state(offset_ns, _CLOCK_RUNNING, 0)
 
     def offset_ns(self) -> int:
-        while True:
-            first, offset_ns = _CLOCK_STRUCT.unpack_from(self._map)
-            second, _ = _CLOCK_STRUCT.unpack_from(self._map)
-            if first == second and not first & 1:
-                return int(offset_ns)
+        offset_ns, mode, frozen_ns = self._read_state()
+        if mode == _CLOCK_FROZEN:
+            return frozen_ns - time.monotonic_ns()
+        return offset_ns
 
     def now_ns(self) -> int:
-        return time.monotonic_ns() + self.offset_ns()
+        offset_ns, mode, frozen_ns = self._read_state()
+        if mode == _CLOCK_FROZEN:
+            return frozen_ns
+        return time.monotonic_ns() + offset_ns
+
+    def freeze_at_ns(self, target_ns: int) -> int:
+        offset_ns, mode, frozen_ns = self._read_state()
+        if mode == _CLOCK_FROZEN:
+            raise RuntimeError("shared clock is already frozen")
+        current = time.monotonic_ns() + offset_ns
+        frozen_ns = max(current, int(target_ns))
+        self._write_state(offset_ns, _CLOCK_FROZEN, frozen_ns)
+        return frozen_ns
+
+    def resume(self) -> int:
+        _, mode, frozen_ns = self._read_state()
+        if mode != _CLOCK_FROZEN:
+            raise RuntimeError("shared clock is not frozen")
+        wall_ns = time.monotonic_ns()
+        self._write_state(frozen_ns - wall_ns, _CLOCK_RUNNING, 0)
+        return frozen_ns
 
     def advance_to_ns(self, target_ns: int) -> tuple[int, int]:
-        before_offset = self.offset_ns()
-        before = time.monotonic_ns() + before_offset
+        offset_ns, mode, frozen_ns = self._read_state()
+        if mode == _CLOCK_FROZEN:
+            target = max(frozen_ns, int(target_ns))
+            if target != frozen_ns:
+                self._write_state(offset_ns, _CLOCK_FROZEN, target)
+            return target, target - frozen_ns
+        before_offset = offset_ns
+        before = time.monotonic_ns() + offset_ns
         if target_ns > before:
             wall_ns = time.monotonic_ns()
-            offset_ns = self.offset_ns()
             current = wall_ns + offset_ns
             if target_ns > current:
-                self.write_offset_ns(offset_ns + target_ns - current)
-        after_offset = self.offset_ns()
+                offset_ns += target_ns - current
+                self._write_state(offset_ns, _CLOCK_RUNNING, 0)
+        after_offset, after_mode, _ = self._read_state()
+        if after_mode != _CLOCK_RUNNING:
+            raise RuntimeError("shared clock changed mode during running advance")
         return time.monotonic_ns() + after_offset, max(0, after_offset - before_offset)
 
     def close(self) -> None:
@@ -74,6 +119,7 @@ class StepState:
     deadline_ns: int | None = None
     graph_count: int = 0
     sealed: bool = False
+    deferred_clock: bool = False
 
 
 class TimeKeeper:
@@ -108,18 +154,24 @@ class TimeKeeper:
         with self.trace_path.open("a", encoding="ascii") as stream:
             stream.write(payload)
 
-    def begin_step(self, key: str) -> int:
+    def begin_step(self, key: str, defer_clock: bool = False) -> int:
         with self._condition:
             if key in self._steps:
                 raise RuntimeError(f"duplicate timewarp step: {key}")
+            if defer_clock and any(state.deferred_clock for state in self._steps.values()):
+                raise RuntimeError("overlapping deferred-clock steps are unsupported")
             now = self.clock.now_ns()
             start_ns = max(now, self.device_frontier_ns)
+            if defer_clock:
+                start_ns = self.clock.freeze_at_ns(start_ns)
+                now = start_ns
             self._steps[key] = StepState(
                 start_ns=start_ns,
                 frontier_ns=start_ns,
                 deadline_ns=start_ns,
+                deferred_clock=defer_clock,
             )
-            self._trace("step_begin", step=key)
+            self._trace("step_begin", step=key, deferred_clock=defer_clock)
             return now
 
     def graph(
@@ -204,6 +256,49 @@ class TimeKeeper:
             )
             return finish
 
+    def complete_step(self, key: str, duration_ns: int, event_count: int) -> int:
+        """Atomically commit and deliver one deferred batch-local causal timeline."""
+        if duration_ns < 0 or event_count <= 0:
+            raise ValueError("completed step duration must be non-negative and event_count positive")
+        with self._condition:
+            state = self._steps.get(key)
+            if state is None:
+                raise RuntimeError(f"completion references unknown step: {key}")
+            if state.sealed:
+                raise RuntimeError(f"completion references sealed step: {key}")
+            if not state.deferred_clock:
+                raise RuntimeError(f"completion requires a deferred-clock step: {key}")
+            if state.graph_count:
+                raise RuntimeError(f"completed step already has graph reservations: {key}")
+            if self.output_pending:
+                raise RuntimeError(
+                    f"completed causal step has {self.output_pending} pending output(s): {key}"
+                )
+            finish = state.start_ns + duration_ns
+            state.frontier_ns = finish
+            state.deadline_ns = finish
+            state.graph_count = event_count
+            state.sealed = True
+            self.device_frontier_ns = max(self.device_frontier_ns, finish)
+            self.graph_events += event_count
+            now, jumped = self.clock.advance_to_ns(finish)
+            now = self.clock.resume()
+            if jumped:
+                self.jumps += 1
+                self.jumped_ns += jumped
+            self.completed_steps += 1
+            del self._steps[key]
+            self._trace(
+                "step_causal_complete",
+                step=key,
+                duration_ns=duration_ns,
+                finish_ns=finish,
+                events=event_count,
+                jumped_ns=jumped,
+            )
+            self._condition.notify_all()
+            return now
+
     def seal_step(self, key: str) -> int:
         with self._condition:
             state = self._steps.get(key)
@@ -273,6 +368,8 @@ class TimeKeeper:
                     self.deadline_overrun_max_ns, overrun_ns
                 )
             now, jumped = self.clock.advance_to_ns(state.frontier_ns)
+            if state.deferred_clock:
+                now = self.clock.resume()
             if jumped:
                 self.jumps += 1
                 self.jumped_ns += jumped
@@ -329,6 +426,7 @@ class TimeKeeper:
                         "deadline_ns": int(state.deadline_ns or state.frontier_ns),
                         "graph_count": state.graph_count,
                         "sealed": state.sealed,
+                        "deferred_clock": state.deferred_clock,
                     }
                     for key, state in sorted(self._steps.items())
                 },
@@ -369,7 +467,11 @@ class TimeKeeperServer(socketserver.ThreadingUnixStreamServer):
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         command = request.get("command")
         if command == "begin_step":
-            return {"now_ns": self.keeper.begin_step(str(request["step"]))}
+            return {
+                "now_ns": self.keeper.begin_step(
+                    str(request["step"]), bool(request.get("defer_clock", False))
+                )
+            }
         if command == "graph":
             step = request.get("step")
             return {
@@ -390,6 +492,12 @@ class TimeKeeperServer(socketserver.ThreadingUnixStreamServer):
             return {
                 "deadline_ns": self.keeper.set_step_duration(
                     str(request["step"]), int(request["duration_ns"])
+                )
+            }
+        if command == "complete_step":
+            return {
+                "deadline_ns": self.keeper.complete_step(
+                    str(request["step"]), int(request["duration_ns"]), int(request["event_count"])
                 )
             }
         if command == "seal_step":
@@ -446,9 +554,11 @@ class TimewarpClient:
     def current_step(self) -> str | None:
         return getattr(self._local, "step", None)
 
-    def begin_step(self, key: str) -> int:
+    def begin_step(self, key: str, *, defer_clock: bool = False) -> int:
         self.set_current_step(key)
-        return int(self._rpc("begin_step", step=key)["now_ns"])
+        return int(
+            self._rpc("begin_step", step=key, defer_clock=defer_clock)["now_ns"]
+        )
 
     def graph(self, program: str, duration_ns: int, deadline_slack_ns: int = 0) -> int:
         return int(
@@ -472,6 +582,16 @@ class TimewarpClient:
         return int(
             self._rpc(
                 "set_step_duration", step=key, duration_ns=duration_ns
+            )["deadline_ns"]
+        )
+
+    def complete_step(self, key: str, duration_ns: int, event_count: int) -> int:
+        return int(
+            self._rpc(
+                "complete_step",
+                step=key,
+                duration_ns=duration_ns,
+                event_count=event_count,
             )["deadline_ns"]
         )
 
