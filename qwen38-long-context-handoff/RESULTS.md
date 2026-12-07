@@ -52,6 +52,13 @@ The repeated startup compilation was traced to the random simulator bootstrap di
 
 The cache identity change is unit-tested, but a successful post-change hardware cache-hit startup has not yet been observed. The next clean pair run may create the first post-change artifact set; subsequent runs can measure cache-hit startup time.
 
+Reproducible source patches are split by repository root:
+
+- Apply `patches/qwen38-causal-timewarp-runtime.patch` from `pypto-pinned/runtime` (SHA256 `906bf5af3aff51f487f3acd501c477c869201d675b00a8b182249d4d1a1e6328`).
+- Apply `patches/qwen38-pypto-cache-hooks.patch` from `pypto-pinned` (SHA256 `33953760fa750ebf27a05888cb17f5c257ef2da96261f3e6124095c48c1a0d7c`).
+
+The second patch contains the replacement hook support, content-sensitive `LD_PRELOAD` identity, stable simulator identity `PYTHONPATH`, explicit dirty-runtime revision, and their unit tests. These patches document implementation state; they do not claim a successful hardware cache hit.
+
 ## Verification
 
 - Qwen adapter and timewarp tests: `54 passed`.

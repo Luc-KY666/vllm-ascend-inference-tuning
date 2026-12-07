@@ -1,0 +1,248 @@
+diff --git a/python/pypto/backend/pto_backend.py b/python/pypto/backend/pto_backend.py
+index 63158ce37..6b62a095e 100644
+--- a/python/pypto/backend/pto_backend.py
++++ b/python/pypto/backend/pto_backend.py
+@@ -235,13 +235,25 @@ def _run_ptoas(
+     if ptoas_flags:
+         cmd.extend(ptoas_flags)
+ 
++    timeout_text = os.environ.get("PYPTO_PTOAS_COMPILE_TIMEOUT_SECONDS", "60")
++    try:
++        timeout_seconds = float(timeout_text)
++    except ValueError as exc:
++        raise RuntimeError(
++            f"PYPTO_PTOAS_COMPILE_TIMEOUT_SECONDS must be a positive number, got {timeout_text!r}"
++        ) from exc
++    if timeout_seconds <= 0:
++        raise RuntimeError(
++            f"PYPTO_PTOAS_COMPILE_TIMEOUT_SECONDS must be positive, got {timeout_text!r}"
++        )
++
+     try:
+         result = subprocess.run(
+             cmd,
+             capture_output=True,
+             text=True,
+             check=False,
+-            timeout=60,
++            timeout=timeout_seconds,
+         )
+     except subprocess.TimeoutExpired as exc:
+         raise RuntimeError(f"ptoas compilation timed out after {exc.timeout}s") from exc
+diff --git a/python/pypto/jit/_toolchain.py b/python/pypto/jit/_toolchain.py
+index b52ab82bb..4f0621c1a 100644
+--- a/python/pypto/jit/_toolchain.py
++++ b/python/pypto/jit/_toolchain.py
+@@ -15,6 +15,7 @@ are handled separately. Discovery is cached by effective tool selection.
+ """
+ 
+ import ast
++import hashlib
+ import importlib
+ import json
+ import os
+@@ -958,6 +959,27 @@ def _selected_compiler(platform: str) -> Any:
+     return compiler
+ 
+ 
++@lru_cache(maxsize=32)
++def _preload_content_digest(value: str) -> str:
++    paths = [part for part in re.split(r"[:\s]+", value) if part]
++    if not paths:
++        raise ValueError("LD_PRELOAD is empty")
++    entries: list[tuple[str, ...]] = []
++    for raw in paths:
++        path = Path(raw)
++        if not path.is_absolute():
++            raise ValueError(f"LD_PRELOAD content identity requires absolute paths, got {raw!r}")
++        resolved = path.resolve(strict=True)
++        if not resolved.is_file():
++            raise ValueError(f"LD_PRELOAD entry is not a file: {resolved}")
++        digests = []
++        for dependency in _elf_inputs(resolved):
++            with dependency.open("rb") as stream:
++                digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
++        entries.append(tuple(sorted(digests)))
++    return digest_record(tuple(entries))
++
++
+ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
+     """Resolve effective tools; return explicit unavailable evidence on failure."""
+     try:
+@@ -966,6 +988,12 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
+             raise ValueError(f"PYPTO_CACHE_IDENTITY must be build or content, got {policy!r}")
+         # These mechanisms can redirect arbitrary implicit inputs. Supporting
+         # them requires tracing their dependencies, not hashing their strings.
++        preload = os.environ.get("LD_PRELOAD")
++        preload_digest = None
++        if preload:
++            if policy != "content":
++                raise ValueError("Implicit dependency override requires a cache adapter: LD_PRELOAD")
++            preload_digest = _preload_content_digest(preload)
+         unsupported = {
+             "CPATH": os.environ.get("CPATH"),
+             "CPLUS_INCLUDE_PATH": os.environ.get("CPLUS_INCLUDE_PATH"),
+@@ -973,7 +1001,6 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
+             "COMPILER_PATH": os.environ.get("COMPILER_PATH"),
+             "GCC_EXEC_PREFIX": os.environ.get("GCC_EXEC_PREFIX"),
+             "LIBRARY_PATH": os.environ.get("LIBRARY_PATH"),
+-            "LD_PRELOAD": os.environ.get("LD_PRELOAD"),
+             "LD_AUDIT": os.environ.get("LD_AUDIT"),
+         }
+         for name, value in unsupported.items():
+@@ -991,9 +1018,13 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
+             if loader_path is not None and any(not os.path.isabs(p) for p in re.split("[:;]", loader_path))
+             else None
+         )
++        identity_pythonpath = os.environ.get(
++            "PYPTO_CACHE_IDENTITY_PYTHONPATH", os.environ.get("PYTHONPATH")
++        )
+         build_context = (
+             policy,
+             os.environ.get("PYPTO_CACHE_EPOCH"),
++            preload_digest,
+             platform,
+             runtime_name,
+             sanitizers,
+@@ -1002,7 +1033,7 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
+             loader_path,
+             loader_cwd,
+             os.environ.get("PTOAS_PYTHON"),
+-            os.environ.get("PYTHONPATH"),
++            identity_pythonpath,
+             os.environ.get("PYTHONHOME"),
+             os.environ.get("PYTHONUSERBASE"),
+             os.environ.get("PYTHONNOUSERSITE"),
+@@ -1040,7 +1071,7 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
+                     inputs = discover_builds(lambda: _selected_compiler(platform), ptoas, runtime_name)
+                 identity = _identity_cache.capture(inputs)
+                 if identity.usable:
+-                    if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH"):
++                    if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH") or preload_digest is not None:
+                         identity = replace(identity, pypto=digest_record((identity.pypto, build_context)))
+                     _identities[selected] = identity
+             return identity
+diff --git a/python/pypto/runtime/device_runner.py b/python/pypto/runtime/device_runner.py
+index 0ce0f96fc..21ba5ab6d 100644
+--- a/python/pypto/runtime/device_runner.py
++++ b/python/pypto/runtime/device_runner.py
+@@ -176,6 +176,10 @@ def _clean_git_revision(repo_root: Path) -> tuple[bool, str | None]:
+ 
+ def _runtime_revision(compiler: KernelCompiler) -> str | None:
+     """Return the runtime source/build revision used by *compiler*."""
++    explicit_revision = os.environ.get("PYPTO_RUNTIME_SOURCE_REVISION", "").strip()
++    if explicit_revision:
++        return explicit_revision
++
+     project_root = getattr(compiler, "project_root", None)
+     if project_root is not None:
+         is_checkout, revision = _clean_git_revision(Path(project_root))
+diff --git a/tests/ut/jit/test_toolchain_inventory.py b/tests/ut/jit/test_toolchain_inventory.py
+index d21bc2196..f96e20d8b 100644
+--- a/tests/ut/jit/test_toolchain_inventory.py
++++ b/tests/ut/jit/test_toolchain_inventory.py
+@@ -625,6 +625,33 @@ def test_implicit_dependency_override_bypasses(monkeypatch, name):
+     assert name in identity.failures[0].reason
+ 
+ 
++def test_preload_content_identity_is_path_independent_and_content_sensitive(tmp_path, monkeypatch):
++    first = tmp_path / "first/interposer.so"
++    second = tmp_path / "second/interposer.so"
++    first.parent.mkdir()
++    second.parent.mkdir()
++    first.write_bytes(b"same interposer")
++    second.write_bytes(b"same interposer")
++    monkeypatch.setattr(_toolchain, "_elf_inputs", lambda path: {path})
++    _toolchain._preload_content_digest.cache_clear()
++    first_digest = _toolchain._preload_content_digest(str(first.resolve()))
++    second_digest = _toolchain._preload_content_digest(str(second.resolve()))
++    assert first_digest == second_digest
++    second.write_bytes(b"changed interposer")
++    _toolchain._preload_content_digest.cache_clear()
++    assert _toolchain._preload_content_digest(str(second.resolve())) != first_digest
++
++
++def test_build_identity_rejects_absolute_ld_preload(tmp_path, monkeypatch):
++    preload = tmp_path / "interposer.so"
++    preload.write_bytes(b"interposer")
++    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
++    monkeypatch.setenv("LD_PRELOAD", str(preload.resolve()))
++    identity = _toolchain.capture_toolchain("a2a3", "tensormap_and_ringbuffer")
++    assert not identity.usable
++    assert "LD_PRELOAD" in identity.failures[0].reason
++
++
+ def test_implicit_include_roots_are_resolved_and_required(tmp_path):
+     root = tmp_path / "headers"
+     root.mkdir()
+@@ -993,6 +1020,38 @@ def test_adapter_drift_returns_unavailable_evidence(monkeypatch, tmp_path, error
+     assert "changed compiler inventory" in result.failures[0].reason
+ 
+ 
++@pytest.mark.usefixtures("compiler_metadata")
++def test_explicit_cache_identity_pythonpath_ignores_ephemeral_bootstrap(
++    tmp_path, monkeypatch
++):
++    payload = tmp_path / "toolchain"
++    payload.write_bytes(b"compiler resources")
++    component = _toolchain._component({payload})
++    inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
++    compiler = SimpleNamespace(project_root=tmp_path, _sanitizers=None)
++    monkeypatch.setattr(_toolchain, "_compiler", lambda *args: compiler)
++    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: payload)
++    monkeypatch.setattr(_toolchain, "_identities", {})
++    monkeypatch.setattr(_toolchain, "_identity_cache", _toolchain.InstallationIdentityCache())
++    discoveries = []
++
++    def discover(*args):
++        discoveries.append(True)
++        return inputs
++
++    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "content")
++    monkeypatch.delenv("PYPTO_CACHE_EPOCH", raising=False)
++    monkeypatch.setattr(_toolchain, "_discover", discover)
++    monkeypatch.setenv("PYPTO_CACHE_IDENTITY_PYTHONPATH", "/stable/serving:/stable/pypto")
++    monkeypatch.setenv("PYTHONPATH", "/tmp/bootstrap-one:/stable/serving:/stable/pypto")
++    first = _toolchain.capture_toolchain("a2a3", "tensormap_and_ringbuffer")
++    monkeypatch.setenv("PYTHONPATH", "/tmp/bootstrap-two:/stable/serving:/stable/pypto")
++    second = _toolchain.capture_toolchain("a2a3", "tensormap_and_ringbuffer")
++
++    assert first.usable and second == first
++    assert discoveries == [True]
++
++
+ @pytest.mark.usefixtures("compiler_metadata")
+ @pytest.mark.parametrize("policy", ["build", "content"])
+ @pytest.mark.parametrize("selection", ["cwd", "PATH"])
+diff --git a/tests/ut/runtime/test_binary_cache_context.py b/tests/ut/runtime/test_binary_cache_context.py
+index b8aa03235..b455f2832 100644
+--- a/tests/ut/runtime/test_binary_cache_context.py
++++ b/tests/ut/runtime/test_binary_cache_context.py
+@@ -223,6 +223,27 @@ def test_dirty_runtime_checkout_disables_binary_reuse(device_runner, monkeypatch
+     assert context is None
+ 
+ 
++def test_explicit_runtime_source_revision_enables_dirty_runtime_reuse(
++    device_runner, monkeypatch, tmp_path: Path
++) -> None:
++    runtime_root = tmp_path / "runtime"
++    pto_isa_root = tmp_path / "pto-isa"
++    _init_git_repo(runtime_root)
++    pto_isa_revision = _init_git_repo(pto_isa_root)
++    (runtime_root / "tracked.hpp").write_text("// locally modified\n", encoding="utf-8")
++    explicit_revision = f"{_RUNTIME_OLD}-dirty-{'d' * 64}"
++    monkeypatch.setenv("PYPTO_RUNTIME_SOURCE_REVISION", explicit_revision)
++
++    context = device_runner._current_binary_context(
++        SimpleNamespace(project_root=runtime_root),
++        platform="a2a3sim",
++        runtime_name="tensormap_and_ringbuffer",
++        pto_isa_root=str(pto_isa_root),
++    )
++
++    assert context == _context(runtime_revision=explicit_revision, pto_isa_revision=pto_isa_revision)
++
++
+ def test_dirty_pto_isa_checkout_disables_binary_reuse(device_runner, monkeypatch, tmp_path: Path) -> None:
+     pto_isa_root = tmp_path / "pto-isa"
+     _init_git_repo(pto_isa_root)
