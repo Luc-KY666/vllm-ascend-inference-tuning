@@ -4,9 +4,9 @@ Updated: 2026-12-07
 
 ## Current Decision
 
-Accelerated timewarp is not accepted. The fixed formal physical pair is `0,1`. The v13 `native_control_flow_tp_task_causal_replay` plan is diagnostic-only until a clean hardware run proves structure and TTFT/TPOT/E2EL accuracy.
+Accelerated timewarp is not accepted. The fixed formal physical pair is `0,1`. The v13 `native_control_flow_tp_task_causal_replay` plan has now completed a clean structural diagnostic on pair `4,5`, but remains diagnostic-only until pair01 proves TTFT/TPOT/E2EL accuracy.
 
-No non-01 pair has completed a valid v13 workload measurement. Runs on other pairs have reached compilation or callable loading, but all were rejected before warmup because the device lease changed or the pair was occupied during preflight.
+The pair45 run completed warmup and measurement with a clean lease, 10 measured steps, 20 graph events, 10 causal jumps, positive jumped time, and no pending work or deadline overrun. It proves that the paired-rank replay implementation runs end to end on hardware. It does not replace pair01 accuracy evidence.
 
 ## Accepted Foundation
 
@@ -43,14 +43,15 @@ All entries below are excluded from model fitting and formal acceptance.
 | `timewarp-tp-task-replay-diag-pair01-20261207T045633Z` | 0,1 | rejected | Same lease-change failure after startup preparation. |
 | `timewarp-tp-task-replay-smoke-pair45-20261207T064735Z` | 4,5 | rejected | Compile and callable loading completed, then lease changed to two processes per NPU before measurement. Task-owned residual processes were terminated. |
 | `timewarp-tp-task-replay-smoke-pair45-20261207T075233Z` | 4,5 | not started | External process occupied NPU4 during strict-memory precheck. |
+| `timewarp-tp-task-replay-smoke-pair45-20261207T081453Z` | 4,5 | accepted structural diagnostic | Clean lease; warmup concurrency 2; measured 10 steps, 20 graph events, 10 jumps, `22.697732908s` jumped, 0 overrun, 0 pending; 88/88 terminal records valid across warmup and measurement. |
 
-The run directories contain the corresponding `INVALIDATED.json` or `NOT_STARTED.json` records. No workload timing from these runs is valid evidence.
+The rejected/not-started run directories contain the corresponding `INVALIDATED.json` or `NOT_STARTED.json` records. The accepted pair45 run contains an `ACCEPTED.json` explicitly scoped to structural diagnostics and excluded from formal pair01 accuracy.
 
 ## Cache Hardening
 
 The repeated startup compilation was traced to the random simulator bootstrap directory being included in `PYTHONPATH`, which changed the PyPTO toolchain identity on every run. The launcher now supplies stable `PYPTO_CACHE_IDENTITY_PYTHONPATH` while retaining the temporary bootstrap path for actual execution. Artifact materialization now uses a unique empty child directory per artifact and preserves the replacement hook.
 
-The cache identity change is unit-tested, but a successful post-change hardware cache-hit startup has not yet been observed. The next clean pair run may create the first post-change artifact set; subsequent runs can measure cache-hit startup time.
+The post-change pair45 hardware run completed successfully, proving production materialization and replacement-hook execution (`24` unique modeled stub variants). Its cold-total wall was `746.214s`, including first-build startup, while the measured request phase used `7.559s` replay wall. A second same-identity run is still required to quantify a true persistent-cache-hit startup.
 
 Reproducible source patches are split by repository root:
 
@@ -68,7 +69,7 @@ The second patch contains the replacement hook support, content-sensitive `LD_PR
 
 ## Next Actions
 
-1. Wait for a naturally free pair and complete one post-fix v13 diagnostic through warmup and measurement.
+1. Re-run pair45 with the same stable identity to quantify persistent-cache-hit startup if another clean window appears.
 2. Keep pair01 as the only formal accuracy pair.
 3. Once pair01 has a clean 60 second lease, run v13 and compare TTFT, TPOT, and E2EL against the fixed native-A/native-B reference.
-4. Do not update formal acceptance or acceleration values until all structure and accuracy gates pass.
+4. Do not update formal acceptance or acceleration values until all pair01 structure and accuracy gates pass.
